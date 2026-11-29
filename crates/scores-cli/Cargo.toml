@@ -15,6 +15,8 @@ clap = { workspace = true }
 scores-core = { workspace = true }
 scores-format-abc = { workspace = true }
 scores-format-chordpro = { workspace = true }
+scores-format-finale = { workspace = true }
+scores-format-forte = { workspace = true }
 scores-format-guitarpro = { workspace = true }
 scores-format-mei = { workspace = true }
 scores-format-midi = { workspace = true }

@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-quick-xml = { workspace = true }
+mei-scores = { workspace = true }
 scores-core = { workspace = true }

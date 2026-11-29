@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-guitarpro = "0.4"
+guitarpro = { workspace = true }
 scores-core = { workspace = true }

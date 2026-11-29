@@ -1,0 +1,14 @@
+[package]
+name = "scores-format-forte"
+description = "Forte (.fnf) reader plugin for scores-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+forte-scores = { workspace = true }
+scores-core = { workspace = true }
+
+[dev-dependencies]
+midly = { workspace = true }

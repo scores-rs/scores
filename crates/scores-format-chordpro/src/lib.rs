@@ -19,9 +19,28 @@
 //!   are written/read as standard `{comment: D.S. al Coda}` directives.
 //! - **Dynamics and fermatas** are carried through via a non-standard
 //!   bolt-on `<token>` text convention (see [`convert`]).
+//! - **Lyrics**: the text after a chord is that chord's lyric (verse 1),
+//!   split into syllables where a chord falls inside a word; on write, one
+//!   verse's syllables follow the chords they fall under.
+//! - **Comments** other than navigation marks are text directions; a
+//!   **chorus** block is a "Chorus" rehearsal mark (other rehearsal marks
+//!   are written as comments).
+//! - **Credits and capo**: `{capo}` is [`scores_core::Part::capo`];
+//!   `{subtitle}`, `{lyricist}`, `{arranger}` and `{copyright}` are
+//!   [`scores_core::Credits`]. The `chordpro` crate's grammar knows only
+//!   title, artist and capo, so the reader takes the others out before
+//!   parsing.
 //! - Multi-voice, hairpins, articulations, ornaments, grace notes, repeats,
 //!   volta endings and barline styles have no equivalent in ChordPro's
-//!   chord/lyric lines and are not attempted.
+//!   chord/lyric lines and are not attempted. The grammar has no other
+//!   sections (`{start_of_verse}`, bridges) or directives (`{key}`,
+//!   `{tempo}`), and rejects files that use them.
+//!
+//! What a conversion leaves out (lyrics with no chord to go on and
+//! annotations on read; notes without a chord symbol, other parts, other
+//! verses, repeats on write) is
+//! reported through [`FormatReader::read_reporting`] and
+//! [`FormatWriter::write_reporting`].
 //!
 //! [`Song`]: chordpro::Song
 
@@ -29,19 +48,19 @@ mod convert;
 mod read;
 mod write;
 
-use scores_core::{Format, FormatReader, FormatWriter, Result, Score};
+use scores_core::{Format, FormatReader, FormatWriter, LossReport, Result, Score};
 
 pub struct ChordProFormat;
 
 impl FormatReader for ChordProFormat {
-    fn read(&self, data: &[u8]) -> Result<Score> {
-        read::read(data)
+    fn read_reporting(&self, data: &[u8], losses: &mut LossReport) -> Result<Score> {
+        read::read(data, losses)
     }
 }
 
 impl FormatWriter for ChordProFormat {
-    fn write(&self, score: &Score) -> Result<Vec<u8>> {
-        write::write(score)
+    fn write_reporting(&self, score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+        write::write(score, losses)
     }
 }
 
@@ -106,6 +125,17 @@ mod tests {
                 assert_eq!(pitches(ea), pitches(eb));
             }
         }
+    }
+
+    #[test]
+    fn transposing_part_is_written_at_concert_pitch() {
+        let mut score = ChordProFormat.read(SONG.as_bytes()).unwrap();
+        score.parts[0].instrument.transposition = scores_core::Transposition::from_chromatic(-2);
+        let written = String::from_utf8(ChordProFormat.write(&score).unwrap()).unwrap();
+        assert!(
+            written.contains("[Bb]a line with a [F]chord \n[Gm]line [Eb]here \n"),
+            "{written}"
+        );
     }
 
     #[test]
@@ -191,7 +221,11 @@ mod tests {
         let song = "[Ebmaj7/G]a [F#m7b5] <ferm>[N.C.]c [Dsus4]d\n";
         let score = ChordProFormat.read(song.as_bytes()).unwrap();
         let written = String::from_utf8(ChordProFormat.write(&score).unwrap()).unwrap();
-        assert!(written.contains("[Ebmaj7/G] [F#m7b5] <ferm>[N.C.] [Dsus4]"));
+        // "N.C." becomes a rest, which can't hold the lyric "c".
+        assert!(
+            written.contains("[Ebmaj7/G]a [F#m7b5] <ferm>[N.C.] [Dsus4]d "),
+            "{written}"
+        );
         let reread = ChordProFormat.read(written.as_bytes()).unwrap();
         assert_eq!(symbols(&reread), symbols(&score));
         // A fermata over "N.C." lands on the rest it becomes.
@@ -243,12 +277,19 @@ mod tests {
         })
         .collect();
         let score = Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
             title: None,
             composer: None,
             parts: vec![Part {
+                capo: 0,
+                tuning: Vec::new(),
+                staves: 1,
+                short_name: None,
                 id: "P1".into(),
                 name: None,
                 measures,
+                instrument: Default::default(),
             }],
         };
 
@@ -287,9 +328,15 @@ mod tests {
             chord(&[(Step::G, 0, 3), (Step::C, 0, 4), (Step::E, 0, 4)]),
         ];
         let score = Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
             title: None,
             composer: None,
             parts: vec![Part {
+                capo: 0,
+                tuning: Vec::new(),
+                staves: 1,
+                short_name: None,
                 id: "P1".into(),
                 name: None,
                 measures: vec![Measure::single_voice(
@@ -297,6 +344,7 @@ mod tests {
                     MeasureAttributes::default(),
                     events,
                 )],
+                instrument: Default::default(),
             }],
         };
         let written = String::from_utf8(ChordProFormat.write(&score).unwrap()).unwrap();
@@ -327,7 +375,7 @@ mod tests {
         let written = String::from_utf8(ChordProFormat.write(&score).unwrap()).unwrap();
         assert_eq!(
             written,
-            "\n{comment: Segno}\n[C] \n[G] \n{comment: D.S. al Coda}\n{comment: Coda}\n[F] \n{comment: Fine}\n"
+            "\n{comment: Segno}\n[C]a \n{comment: Play twice}\n[G]b \n{comment: D.S. al Coda}\n{comment: Coda}\n[F]c \n{comment: Fine}\n"
         );
         let reread = ChordProFormat.read(written.as_bytes()).unwrap();
         assert_eq!(navigation(&reread), navigation(&score));
@@ -353,5 +401,210 @@ mod tests {
         let written = ChordProFormat.write(&score).unwrap();
         let reread = ChordProFormat.read(&written).unwrap();
         assert_eq!(reread.parts[0].measures, score.parts[0].measures);
+    }
+
+    #[test]
+    fn chord_chart_loses_nothing_either_way() {
+        let chart = "{title: Chart}\n{artist: Someone}\n\n[C] [G] [Am] [F]\n[Dm7] [G7] [C]\n";
+        let mut losses = LossReport::new();
+        let score = ChordProFormat
+            .read_reporting(chart.as_bytes(), &mut losses)
+            .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+
+        let mut losses = LossReport::new();
+        ChordProFormat.write_reporting(&score, &mut losses).unwrap();
+        assert!(losses.is_empty(), "{losses}");
+    }
+
+    #[test]
+    fn reads_lyrics_sections_comments_capo_and_credits() {
+        use scores_core::{Lyric, Syllabic};
+        let song = "{title: Song}\n{subtitle: The B side}\n{lyricist: Someone}\n\
+                    {copyright: 2024 Nobody}\n{capo: 2}\n{comment: Slowly}\n\
+                    {comment: D.S. al Coda}\n\
+                    Verse [C]one, Hel[G]lo\nOnly words\n\n\
+                    {soc}\n[G]Chorus [*riff]line\n{eoc}\n";
+        let mut losses = LossReport::new();
+        let score = ChordProFormat
+            .read_reporting(song.as_bytes(), &mut losses)
+            .unwrap();
+        assert_eq!(losses.get("lyrics"), 1, "{losses}");
+        assert_eq!(
+            losses.get("lyrics before a line's first chord"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(losses.get("annotations"), 1, "{losses}");
+        assert_eq!(losses.get("capo"), 0, "{losses}");
+
+        assert_eq!(score.credits.subtitle.as_deref(), Some("The B side"));
+        assert_eq!(score.credits.lyricist.as_deref(), Some("Someone"));
+        assert_eq!(score.credits.copyright.as_deref(), Some("2024 Nobody"));
+        let part = &score.parts[0];
+        assert_eq!(part.capo, 2);
+        let measures = &part.measures;
+        assert_eq!(measures[0].directions.len(), 1);
+        assert_eq!(measures[0].directions[0].text, "Slowly");
+        assert_eq!(measures[0].rehearsal_mark, None);
+        assert_eq!(measures[1].rehearsal_mark.as_deref(), Some("Chorus"));
+
+        let lyrics = |m: usize| -> Vec<Lyric> {
+            measures[m].voices[0]
+                .events
+                .iter()
+                .flat_map(|e| e.notes().first())
+                .flat_map(|n| n.lyrics.clone())
+                .collect()
+        };
+        let first = lyrics(0);
+        // Everything up to the next chord is one chord's lyric.
+        assert_eq!(first[0].text, "one, Hel");
+        assert_eq!(first[0].syllabic, Syllabic::Begin);
+        assert_eq!(first[1].text, "lo");
+        assert_eq!(first[1].syllabic, Syllabic::End);
+        // The annotation's text joins the chord before it.
+        assert_eq!(lyrics(1), vec![Lyric::new(1, "Chorus line")]);
+    }
+
+    #[test]
+    fn lyrics_texts_and_credits_round_trip() {
+        let song = "{title: Song}\n{subtitle: Sub}\n{artist: Someone}\n{lyricist: Lyr}\n\
+                    {arranger: Arr}\n{copyright: Copy}\n{capo: 3}\n\n\
+                    {comment: Slowly}\n[C]Hel[G]lo world \n{start_of_chorus}\n\
+                    <mf>[F]Sing [C]along \n[G] \n{end_of_chorus}\n";
+        let score = ChordProFormat.read(song.as_bytes()).unwrap();
+        let mut losses = LossReport::new();
+        let written =
+            String::from_utf8(ChordProFormat.write_reporting(&score, &mut losses).unwrap())
+                .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        let header = "{title: Song}\n{subtitle: Sub}\n{artist: Someone}\n{lyricist: Lyr}\n\
+                      {arranger: Arr}\n{copyright: Copy}\n{capo: 3}\n\n";
+        let body = "{comment: Slowly}\n[C]Hel[G]lo world \n\n{start_of_chorus}\n\
+                    <mf>[F]Sing [C]along \n[G] \n{end_of_chorus}\n";
+        assert_eq!(written, format!("{header}{body}"));
+        let reread = ChordProFormat.read(written.as_bytes()).unwrap();
+        assert_eq!(reread, score);
+    }
+
+    #[test]
+    fn writes_lead_sheet_lyrics_under_their_chords() {
+        use scores_core::{
+            ChordSymbol, Duration, Lyric, Measure, Note, NoteValue, Pitch, Step, Syllabic, Tie,
+        };
+        let note = |symbol: Option<&str>, lyrics: Vec<Lyric>| {
+            let mut note = Note::new(
+                Pitch::new(Step::C, 0, 5),
+                Duration::new(NoteValue::Quarter),
+                Tie::None,
+            );
+            note.chord_symbol = symbol.and_then(ChordSymbol::parse);
+            note.lyrics = lyrics;
+            Event::Note(note)
+        };
+        let syllable = |text: &str, syllabic| Lyric {
+            syllabic,
+            ..Lyric::new(1, text)
+        };
+        let mut labelled = Lyric::new(1, "Twin");
+        labelled.syllabic = Syllabic::Begin;
+        labelled.label = Some("1.".into());
+        let mut measure = Measure::single_voice(
+            1,
+            Default::default(),
+            vec![
+                note(Some("C"), vec![labelled, Lyric::new(2, "Bah")]),
+                note(None, vec![syllable("kle", Syllabic::End)]),
+                note(Some("F"), vec![Lyric::new(1, "twin")]),
+                note(None, vec![]),
+            ],
+        );
+        measure.rehearsal_mark = Some("A".into());
+        let mut score = Score::default();
+        score.parts.push(scores_core::Part {
+            measures: vec![measure],
+            ..Default::default()
+        });
+        let mut losses = LossReport::new();
+        let written =
+            String::from_utf8(ChordProFormat.write_reporting(&score, &mut losses).unwrap())
+                .unwrap();
+        assert_eq!(written, "\n\n{comment: A}\n[C]Twinkle [F]twin \n");
+        assert_eq!(losses.get("lyrics"), 1, "{losses}");
+        assert_eq!(losses.get("lyric labels"), 1, "{losses}");
+        assert_eq!(
+            losses.get("rehearsal marks, written as comments"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(losses.get("notes without a chord symbol"), 2, "{losses}");
+    }
+
+    #[test]
+    fn reports_melody_parts_and_repeats_on_write() {
+        use scores_core::{
+            ChordSymbol, Duration, Measure, Note, NoteValue, Part, Pitch, Step, Tie,
+        };
+        let note = |step| {
+            Event::Note(Note::new(
+                Pitch::new(step, 0, 4),
+                Duration::new(NoteValue::Half),
+                Tie::None,
+            ))
+        };
+        let mut with_symbol = note(Step::C);
+        with_symbol.set_chord_symbol(ChordSymbol::parse("C"));
+        let mut measure =
+            Measure::single_voice(1, Default::default(), vec![with_symbol, note(Step::D)]);
+        measure.barline.repeat_end = Some(2);
+        let part = Part {
+            capo: 0,
+            tuning: Vec::new(),
+            staves: 1,
+            short_name: None,
+            id: "P1".to_string(),
+            name: None,
+            measures: vec![measure],
+            instrument: Default::default(),
+        };
+        let score = Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
+            title: None,
+            composer: None,
+            parts: vec![
+                part.clone(),
+                Part {
+                    id: "P2".to_string(),
+                    ..part
+                },
+            ],
+        };
+
+        let mut losses = LossReport::new();
+        ChordProFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("notes without a chord symbol"), 1, "{losses}");
+        assert_eq!(losses.get("extra parts"), 1, "{losses}");
+        assert_eq!(losses.get("repeats"), 1, "{losses}");
+
+        // Without any symbol, each note is named as a chord.
+        let mut plain = score.clone();
+        plain.parts.truncate(1);
+        plain.parts[0].measures[0].voices[0].events[0].set_chord_symbol(None);
+        let mut losses = LossReport::new();
+        ChordProFormat.write_reporting(&plain, &mut losses).unwrap();
+        assert_eq!(
+            losses.get("single notes, written as major chords"),
+            2,
+            "{losses}"
+        );
+    }
+
+    #[test]
+    fn an_empty_chorus_block_does_not_crash_the_reader() {
+        let text = "{title: Song}\n{soc}\n\n{eoc}\n[C]La la\n";
+        let score = ChordProFormat.read(text.as_bytes()).unwrap();
+        assert_eq!(score.title.as_deref(), Some("Song"));
     }
 }

@@ -3,44 +3,76 @@
 //! module docs in [`crate`] for what actually survives the round trip.
 
 use crate::convert::{
-    ArticulationMark, MscxBarline, NavigationMark, articulation_to_mscx, barline_to_mscx,
-    clef_to_optimized, duration_to_optimized, dynamic_name, dynamic_velocity, hairpin_subtype,
-    is_mscx_dynamic_subtype, key_signature_to_optimized, navigation_to_mscx, ornament_symbol,
-    pitch_to_optimized, tpc_from_root, tremolo_subtype,
+    articulation_to_optimized, barline_to_optimized, chord_symbol_to_optimized, clef_to_optimized,
+    duration_to_optimized, dynamic_to_optimized, key_signature_to_optimized,
+    navigation_to_optimized, notehead_to_optimized, ornament_to_optimized, pitch_to_optimized,
+    slur_to_optimized, transposition_to_optimized, wedge_to_optimized,
 };
-use crate::mscx::{self, BeatPlan, MeasurePlan, Plan, VoicePlan, xml_escape};
 use guitarpro::model::optimized::LoadedScore;
-use guitarpro::model::optimized::beat::{Beat as OptBeat, Voice as OptVoice};
+use guitarpro::model::optimized::beat::{Beat as OptBeat, GraceNote, Voice as OptVoice};
+use guitarpro::model::optimized::effect::{BeatEvent, HairpinEvent, HairpinKind};
 use guitarpro::model::optimized::global::{
-    Instrument, InstrumentId, InstrumentKind, Score as OptScore, StaffId, TrackId,
+    Instrument, InstrumentId, InstrumentKind, SCORE_FORMAT_VERSION, Score as OptScore, StaffId,
+    TrackId,
 };
 use guitarpro::model::optimized::metadata::{Metadata, TimeSignature as OptTimeSignature};
-use guitarpro::model::optimized::note::{Note as OptNote, TieType};
-use guitarpro::model::optimized::timeline::{JumpKind, MeasureDef, NavigationEvent};
+use guitarpro::model::optimized::note::{
+    Articulation as OptArticulation, Note as OptNote, TieType,
+};
+use guitarpro::model::optimized::timeline::{
+    Barline as OptBarline, BarlineStyle, Ending as OptEnding, EndingKind, JumpKind, MeasureDef,
+    NavigationEvent,
+};
 use guitarpro::model::optimized::track::{MeasureData, StaffDef, StaffDisplay, Track};
 use guitarpro::{MsczArchive, MsczEntry, MsczFile};
+use scores_core::{BarlineType, CreditKind, Feature, NoteValue, is_classic_clef, report_unwritten};
 use scores_core::{
-    Articulation, ChordKind, ChordSymbol, Duration, Dynamic, Event, Measure, Note, Ornament, Part,
-    Result, Score, ScoresError, Tie, TimeSignature, Voice, Wedge,
+    Clef, Duration, Event, KeySignature, LossReport, Measure, Note, Ornament, Part, Rest, Result,
+    Score, ScoresError, Tie, TimeSignature, Transposition, Tuplet, Wedge,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 
 const TICK_RESOLUTION: u16 = 960;
 const MSCX_PATH: &str = "score.mscx";
 
-pub fn write(score: &Score) -> Result<Vec<u8>> {
+pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+    let score = scores_core::single_staff_parts(score, losses);
+    let score: &Score = &score;
     if score.parts.is_empty() {
         return Err(ScoresError::Unsupported(
             "cannot write an empty score to MuseScore format".into(),
         ));
     }
 
-    let loaded = build_loaded_score(score);
-    let mut mscx = guitarpro::convert::mscz::loaded_score_to_mscx(&loaded);
-    // Splice in everything the converter doesn't write (see `crate::mscx`).
-    let plan = build_plan(score, loaded.score.timeline.len());
-    mscx.raw_xml = mscx::inject(&mscx.raw_xml, &plan)?;
+    report_unwritten(
+        score,
+        |feature| match feature {
+            Feature::Clef(clef) => is_classic_clef(clef) || clef == Clef::Tab,
+            Feature::NoteValue(value) => value == NoteValue::OneHundredTwentyEighth,
+            Feature::Barline(kind) => kind != BarlineType::LightHeavyLight,
+            Feature::GraceSlash => true,
+            Feature::ChurchMode(_)
+            | Feature::TimeSymbol(_)
+            | Feature::CompositeMeter { .. }
+            | Feature::Cue
+            | Feature::SlurStyle
+            | Feature::ClefChange => false,
+            Feature::Credit(CreditKind::Copyright) | Feature::ShortName => true,
+            Feature::Lyric | Feature::Credit(_) | Feature::Direction | Feature::RehearsalMark => {
+                false
+            }
+            Feature::Technical(_)
+            | Feature::Arpeggio
+            | Feature::Spanner(_)
+            | Feature::TremoloPair => false,
+            // A capo is reported on its own.
+            Feature::Tuning | Feature::TabPosition => true,
+            Feature::Piece => false,
+        },
+        losses,
+    );
+    let loaded = build_loaded_score(score, losses);
+    let mscx = guitarpro::convert::mscz::loaded_score_to_mscx(&loaded);
 
     let container_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container>\n  <rootfiles>\n    <rootfile full-path=\"{MSCX_PATH}\"/>\n  </rootfiles>\n</container>\n"
@@ -64,28 +96,63 @@ pub fn write(score: &Score) -> Result<Vec<u8>> {
         .map_err(|e| ScoresError::Write(format!("failed to serialize MuseScore file: {e}")))
 }
 
-fn build_loaded_score(score: &Score) -> LoadedScore {
+fn build_loaded_score(score: &Score, losses: &mut LossReport) -> LoadedScore {
     let measure_count = score
         .parts
         .iter()
         .map(|p| p.measures.len())
         .max()
         .unwrap_or(0);
+    note_shared_losses(score, measure_count, losses);
+    // A drum set plays a drum kit, whatever its program.
+    let drum_programs = score
+        .parts
+        .iter()
+        .filter(|p| is_drum_part(p) && p.instrument.midi_program.is_some());
+    losses.note_n("MIDI programs of drum parts", drum_programs.count());
+    losses.note_n("capos", score.parts.iter().filter(|p| p.capo > 0).count());
+    losses.note_n(
+        "string tunings of drum parts",
+        score
+            .parts
+            .iter()
+            .filter(|p| is_drum_part(p) && !p.tuning.is_empty())
+            .count(),
+    );
 
     let instruments: Vec<Instrument> = score
         .parts
         .iter()
         .map(|part| Instrument {
             name: part.name.clone().unwrap_or_else(|| part.id.clone()),
-            abbreviation: None,
+            abbreviation: part.short_name.clone(),
             instrument_sound: None,
             midi_channel: 0,
-            midi_program: 0,
+            midi_port: 0,
+            midi_program: part.instrument.midi_program.unwrap_or(0),
             midi_bank: None,
             volume: None,
             pan: None,
-            kind: InstrumentKind::Pitched,
-            transpose: None,
+            // A part in a percussion clef is a drum set, on a percussion
+            // staff whose notes are drum-map (General MIDI) pitches.
+            kind: if is_drum_part(part) {
+                InstrumentKind::Percussion
+            } else if !part.tuning.is_empty() {
+                // MuseScore lists strings lowest first.
+                InstrumentKind::Stringed {
+                    tuning: part
+                        .tuning
+                        .iter()
+                        .rev()
+                        .map(|&p| pitch_to_optimized(p))
+                        .collect(),
+                    string_count: part.tuning.len().min(u8::MAX as usize) as u8,
+                    capo: part.capo,
+                }
+            } else {
+                InstrumentKind::Pitched
+            },
+            transpose: transposition_to_optimized(part.instrument.transposition),
             gp_strings: Vec::new(),
         })
         .collect();
@@ -93,14 +160,20 @@ fn build_loaded_score(score: &Score) -> LoadedScore {
     let staves: Vec<StaffDef> = score
         .parts
         .iter()
-        .map(|part| StaffDef {
-            clef: clef_to_optimized(
-                part.measures
-                    .first()
-                    .and_then(|m| m.attributes.clef)
-                    .unwrap_or_default(),
-            ),
-            display: StaffDisplay::Notation,
+        .map(|part| {
+            let clef = part
+                .measures
+                .first()
+                .and_then(|m| m.attributes.clef)
+                .unwrap_or_default();
+            StaffDef {
+                clef: clef_to_optimized(clef),
+                display: if clef == Clef::Tab {
+                    StaffDisplay::Tab
+                } else {
+                    StaffDisplay::Notation
+                },
+            }
         })
         .collect();
 
@@ -108,12 +181,13 @@ fn build_loaded_score(score: &Score) -> LoadedScore {
         .parts
         .iter()
         .enumerate()
-        .map(|(index, part)| build_track(part, index, measure_count))
+        .map(|(index, part)| build_track(score, part, index, measure_count, losses))
         .collect();
 
-    let timeline: Vec<MeasureDef> = (0..measure_count)
+    let mut timeline: Vec<MeasureDef> = (0..measure_count)
         .map(|index| build_measure_def(score, index))
         .collect();
+    add_endings(score, &mut timeline);
 
     let first_attrs = score
         .parts
@@ -136,7 +210,7 @@ fn build_loaded_score(score: &Score) -> LoadedScore {
         album: None,
         composer: score.composer.clone(),
         year: None,
-        copyright: None,
+        copyright: score.credits.copyright.clone(),
         identification: None,
         credits: Vec::new(),
         master_tempo,
@@ -151,6 +225,7 @@ fn build_loaded_score(score: &Score) -> LoadedScore {
 
     LoadedScore {
         score: OptScore {
+            format_version: SCORE_FORMAT_VERSION,
             metadata,
             instruments,
             staves,
@@ -165,22 +240,108 @@ fn build_loaded_score(score: &Score) -> LoadedScore {
     }
 }
 
-fn build_track(part: &Part, index: usize, measure_count: usize) -> Track {
+/// Time and key signatures, tempo, repeats, endings and jumps are
+/// system-wide in MuseScore, written from the first part with each
+/// measure: what another part sets differently is lost.
+fn note_shared_losses(score: &Score, measure_count: usize, losses: &mut LossReport) {
+    let mut time_signature = TimeSignature::default();
+    let mut concert_key = KeySignature::default();
+    let mut tempo = scores_core::Tempo::default().bpm;
+    for index in 0..measure_count {
+        let mut parts = score.parts.iter().filter(|p| p.measures.len() > index);
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let shared = &first.measures[index];
+        let sounding = |part: &Part, key| part.instrument.transposition.sounding_key(key);
+        time_signature = shared.attributes.time_signature.unwrap_or(time_signature);
+        if let Some(key) = shared.attributes.key_signature {
+            concert_key = sounding(first, key);
+        }
+        tempo = shared.attributes.tempo.map_or(tempo, |t| t.bpm);
+        for part in parts {
+            let measure = &part.measures[index];
+            let attributes = &measure.attributes;
+            if attributes
+                .time_signature
+                .is_some_and(|t| t != time_signature)
+            {
+                losses.note("time signature changes differing between parts");
+            }
+            if attributes
+                .key_signature
+                .is_some_and(|k| sounding(part, k) != concert_key)
+            {
+                losses.note("key changes differing between parts");
+            }
+            if attributes.tempo.is_some_and(|t| t.bpm != tempo) {
+                losses.note("tempo changes differing between parts");
+            }
+            if measure.barline.repeat_start != shared.barline.repeat_start
+                || measure.barline.repeat_end != shared.barline.repeat_end
+            {
+                losses.note("repeats differing between parts");
+            }
+            if measure.barline.ending != shared.barline.ending {
+                losses.note("endings differing between parts");
+            }
+            if measure.navigation != shared.navigation {
+                losses.note("navigation marks differing between parts");
+            }
+        }
+    }
+}
+
+fn build_track(
+    score: &Score,
+    part: &Part,
+    index: usize,
+    measure_count: usize,
+    losses: &mut LossReport,
+) -> Track {
     let track_id = TrackId(index as u8);
     let mut measures: BTreeMap<_, _> = BTreeMap::new();
+    let mut hairpins = HairpinIds::default();
+    let mut written_key = KeySignature::default();
+    let mut time_signature = TimeSignature::default();
 
     for measure_index in 0..measure_count {
         let Some(measure) = part.measures.get(measure_index) else {
             continue;
         };
+        written_key = measure.attributes.key_signature.unwrap_or(written_key);
+        time_signature = measure.attributes.time_signature.unwrap_or(time_signature);
+        let measure_rest = Rest::new(Duration::from_quarter_length_quantized(
+            time_signature.beats as f64 * 4.0 / time_signature.beat_type as f64,
+        )); // Spelled to match the sounding key MuseScore will show.
+        let interval = part.instrument.transposition.for_written_key(written_key);
         let idx = guitarpro::model::optimized::global::MeasureIndex(measure_index as u16);
 
         let mut voices: HashMap<u8, OptVoice> = HashMap::new();
         for voice in &measure.voices {
             let voice_id = voice.number.saturating_sub(1);
-            let beats = voice.events.iter().map(event_to_beat).collect();
-            voices.insert(voice_id, OptVoice { voice_id, beats });
+            let beats = voice_beats(
+                &voice.events,
+                voice.number,
+                interval,
+                &measure_rest,
+                &mut hairpins,
+                losses,
+            );
+            if voices
+                .insert(voice_id, OptVoice { voice_id, beats })
+                .is_some()
+            {
+                // Another voice of the same number, which this replaces.
+                losses.note("extra voices");
+            }
         }
+        // The timeline has the shared barline; a part's own replaces it.
+        let shared = shared_measure(score, measure_index).map(|m| m.barline.kind);
+        let barline_right = (shared != Some(measure.barline.kind)).then(|| OptBarline {
+            style: barline_to_optimized(measure.barline.kind),
+            ending: None,
+        });
 
         measures.insert(
             idx,
@@ -189,11 +350,20 @@ fn build_track(part: &Part, index: usize, measure_count: usize) -> Track {
                 track_id,
                 repeat: None,
                 voices,
+                barline_right,
                 gp_line_break: 0,
                 gp_simile_mark: None,
+                // The first measure's clef is the staff's own.
+                clef: measure
+                    .attributes
+                    .clef
+                    .filter(|_| measure_index > 0)
+                    .map(clef_to_optimized),
             },
         );
     }
+
+    losses.note_n("hairpins without an end", hairpins.open.len());
 
     Track {
         id: track_id,
@@ -223,8 +393,6 @@ fn build_measure_def(score: &Score, index: usize) -> MeasureDef {
             measure_index: idx,
             kind: JumpKind::RepeatOpen,
             repeat_count: None,
-            volta: None,
-            volta_last: false,
         });
     }
     if let Some(times) = barline.and_then(|b| b.repeat_end) {
@@ -232,8 +400,13 @@ fn build_measure_def(score: &Score, index: usize) -> MeasureDef {
             measure_index: idx,
             kind: JumpKind::RepeatClose,
             repeat_count: Some(times.min(u8::MAX as u32) as u8),
-            volta: None,
-            volta_last: false,
+        });
+    }
+    for &mark in shared.map(|m| m.navigation.as_slice()).unwrap_or_default() {
+        navigation.push(NavigationEvent {
+            measure_index: idx,
+            kind: navigation_to_optimized(mark),
+            repeat_count: None,
         });
     }
 
@@ -249,27 +422,302 @@ fn build_measure_def(score: &Score, index: usize) -> MeasureDef {
             numerator: ts.beats,
             denominator: ts.beat_type,
         }),
+        // The timeline's key is the concert one; `guitarpro` derives a
+        // transposing staff's written key from it.
         key_signature: attrs
             .and_then(|a| a.key_signature)
+            .map(|key| concert_key(score, index, key))
             .map(key_signature_to_optimized),
         marker: None,
         navigation,
         tick_resolution: TICK_RESOLUTION,
         duration_ticks,
         barline_left: None,
-        barline_right: None,
+        barline_right: barline
+            .map(|b| barline_to_optimized(b.kind))
+            .filter(|&style| style != BarlineStyle::Regular)
+            .map(|style| OptBarline {
+                style,
+                ending: None,
+            }),
         gp_beams: None,
         gp_fermatas: Vec::new(),
         gp_free_time: false,
     }
 }
 
-fn event_to_beat(event: &Event) -> OptBeat {
+/// `key`, the written key the shared measure `index` sets, as the
+/// sounding one.
+fn concert_key(score: &Score, index: usize, key: KeySignature) -> KeySignature {
+    let transposition = score
+        .parts
+        .iter()
+        .find(|p| p.measures.get(index).is_some())
+        .map(|p| p.instrument.transposition)
+        .unwrap_or_default();
+    transposition.sounding_key(key)
+}
+
+/// Endings (system-wide, from the first part with each measure, like
+/// repeats): a `Start` on the first measure's left barline, a `Stop`
+/// (closed) or `Discontinue` (open) on the last one's right barline.
+fn add_endings(score: &Score, timeline: &mut [MeasureDef]) {
+    for index in 0..timeline.len() {
+        let Some(ending) = shared_measure(score, index).and_then(|m| m.barline.ending.as_ref())
+        else {
+            continue;
+        };
+        let end = (index + ending.measures.max(1) as usize - 1).min(timeline.len() - 1);
+        let opt_ending = |kind| OptEnding {
+            numbers: ending.numbers.clone(),
+            text: None,
+            kind,
+        };
+        timeline[index].barline_left = Some(OptBarline {
+            style: BarlineStyle::Regular,
+            ending: Some(opt_ending(EndingKind::Start)),
+        });
+        timeline[end]
+            .barline_right
+            .get_or_insert(OptBarline {
+                style: BarlineStyle::Regular,
+                ending: None,
+            })
+            .ending = Some(opt_ending(if ending.closed {
+            EndingKind::Stop
+        } else {
+            EndingKind::Discontinue
+        }));
+    }
+}
+
+/// Hairpin ids for a part: each start pairs with the next stop in its
+/// voice; a stop with nothing open is dropped.
+#[derive(Default)]
+struct HairpinIds {
+    open: HashMap<u8, u8>,
+    next: u8,
+}
+
+impl HairpinIds {
+    /// A start or stop (the writer drops a hairpin that never stops).
+    fn event(&mut self, voice: u8, wedge: Wedge, losses: &mut LossReport) -> Option<BeatEvent> {
+        let kind = wedge_to_optimized(wedge);
+        let id = if kind == HairpinKind::Stop {
+            let Some(id) = self.open.remove(&voice) else {
+                losses.note("hairpin ends without a start");
+                return None;
+            };
+            id
+        } else {
+            self.next = self.next.wrapping_add(1).max(1);
+            if self.open.insert(voice, self.next).is_some() {
+                losses.note("hairpins without an end");
+            }
+            self.next
+        };
+        Some(BeatEvent::Hairpin(HairpinEvent {
+            id,
+            kind,
+            // The model only knows wedges, not "cresc."/"dim." text lines.
+            line: false,
+        }))
+    }
+}
+
+/// A voice's events as beats. Grace events become grace notes of the beat
+/// they precede (or, at the voice's end, follow); what's marked on them -
+/// a dynamic, hairpin or chord symbol - belongs to that beat's segment.
+fn voice_beats(
+    events: &[Event],
+    voice: u8,
+    transposition: Transposition,
+    measure_rest: &Rest,
+    hairpins: &mut HairpinIds,
+    losses: &mut LossReport,
+) -> Vec<OptBeat> {
+    // The MSCX writer has no tuplets: their notes are written plain.
+    losses.note_n("tuplets", tuplet_groups(events).len());
+    let mut beats: Vec<OptBeat> = Vec::new();
+    let mut graces: Vec<GraceNote> = Vec::new();
+    let mut carried: Vec<&Event> = Vec::new();
+    for event in events {
+        let notes = event_notes(event);
+        note_mark_losses(notes, transposition, losses);
+        if notes.first().is_some_and(|n| n.grace) {
+            for (i, note) in notes.iter().enumerate() {
+                graces.push(GraceNote {
+                    note: note_to_optimized(note, transposition),
+                    slash: note.grace_slash,
+                    steal_time: None,
+                    duration: Some(duration_to_optimized(&note.duration)),
+                    with_previous: i > 0,
+                    after: false,
+                });
+            }
+            carried.push(event);
+            continue;
+        }
+        let mut beat = event_to_beat(event, transposition);
+        if matches!(event, Event::Rest(_)) {
+            // MuseScore can't attach grace notes to a rest.
+            losses.note_n("grace notes before a rest", graces.len());
+        }
+        beat.grace_notes = std::mem::take(&mut graces);
+        for grace in carried.drain(..).chain(std::iter::once(event)) {
+            add_segment_marks(&mut beat, grace, voice, hairpins, losses);
+        }
+        beats.push(beat);
+    }
+    if carried.is_empty() {
+        return beats;
+    }
+    match beats.last_mut() {
+        // Grace notes after the last beat follow it.
+        Some(last) => {
+            if last.is_staff_rest() {
+                losses.note_n("grace notes after a rest", graces.len());
+            }
+            for mut grace in graces {
+                grace.after = true;
+                last.grace_notes.push(grace);
+            }
+            for grace in carried {
+                add_segment_marks(last, grace, voice, hairpins, losses);
+            }
+        }
+        // Grace notes alone: on a rest filling the measure, since a grace
+        // note needs a beat to belong to. MuseScore can't attach grace
+        // notes to a rest, so the MSCX writer drops them; the rest and
+        // their marks remain.
+        None => {
+            let mut beat = event_to_beat(&Event::Rest(measure_rest.clone()), transposition);
+            losses.note_n("grace notes without a main note", graces.len());
+            beat.grace_notes = graces;
+            for grace in carried {
+                add_segment_marks(&mut beat, grace, voice, hairpins, losses);
+            }
+            beats.push(beat);
+        }
+    }
+    beats
+}
+
+/// An event's chord symbol, dynamic and hairpin mark, onto `beat` (where
+/// it has none yet).
+fn add_segment_marks(
+    beat: &mut OptBeat,
+    event: &Event,
+    voice: u8,
+    hairpins: &mut HairpinIds,
+    losses: &mut LossReport,
+) {
+    if let Some(symbol) = event.chord_symbol() {
+        if beat.chord.is_none() {
+            beat.chord = Some(chord_symbol_to_optimized(symbol));
+        } else {
+            losses.note("several chord symbols on one beat (first kept)");
+        }
+    }
+    let notes = event_notes(event);
+    for dynamic in notes.iter().filter_map(|n| n.dynamic.as_ref()) {
+        if beat.dynamic.is_none() {
+            beat.dynamic = Some(dynamic_to_optimized(dynamic));
+        } else {
+            losses.note("several dynamics on one beat (first kept)");
+        }
+    }
+    let mut wedges = notes.iter().filter_map(|n| n.wedge);
+    if let Some(wedge) = wedges.next() {
+        beat.events.extend(hairpins.event(voice, wedge, losses));
+    }
+    losses.note_n("several hairpins on one note (one kept)", wedges.count());
+}
+
+/// What the MSCX writer drops or approximates of a note's own marks:
+/// wavy lines (it has no trill line), delayed turns (written as turns), a
+/// grace note's fermata (a fermata belongs to a beat's segment), and
+/// pitches outside its octaves 0-9.
+fn note_mark_losses(notes: &[Note], transposition: Transposition, losses: &mut LossReport) {
+    for note in notes {
+        for ornament in &note.ornaments {
+            match ornament {
+                Ornament::WavyLine => losses.note("wavy lines"),
+                Ornament::DelayedTurn | Ornament::DelayedInvertedTurn => {
+                    losses.note("delayed turns, written as turns");
+                }
+                _ => {}
+            }
+        }
+        if note.grace && note.fermata {
+            losses.note("fermatas on grace notes");
+        }
+        if !(0..=9).contains(&transposition.sounding(note.pitch).octave) {
+            losses.note("notes outside octaves 0 to 9, clamped");
+        }
+    }
+}
+
+/// The tuplets among a voice's events, one ratio per group: a run of
+/// events sharing a ratio (grace notes skipped), closed once it fills the
+/// span of `normal` notes of a plain value no shorter than its own notes'.
+fn tuplet_groups(events: &[Event]) -> Vec<Tuplet> {
+    let mut groups = Vec::new();
+    // The open group's ratio, length so far and shortest note value.
+    let mut open: Option<(Tuplet, f64, f64)> = None;
+    for event in events {
+        if event_notes(event).first().is_some_and(|n| n.grace) {
+            continue;
+        }
+        let duration = event.duration();
+        let Some(tuplet) = duration.tuplet.filter(|t| t.actual != t.normal) else {
+            open = None;
+            continue;
+        };
+        let (length, shortest) = match &mut open {
+            Some((current, length, shortest)) if *current == tuplet => {
+                *length += duration.quarter_length();
+                *shortest = shortest.min(duration.base.quarter_length());
+                (*length, *shortest)
+            }
+            _ => {
+                groups.push(tuplet);
+                let started = (
+                    tuplet,
+                    duration.quarter_length(),
+                    duration.base.quarter_length(),
+                );
+                open = Some(started);
+                (started.1, started.2)
+            }
+        };
+        let unit = length / f64::from(tuplet.normal.max(1));
+        let exponent = unit.log2();
+        if (exponent - exponent.round()).abs() < 1e-9 && unit >= shortest - 1e-9 {
+            open = None;
+        }
+    }
+    groups
+}
+
+fn event_notes(event: &Event) -> &[Note] {
+    match event {
+        Event::Note(n) => std::slice::from_ref(n),
+        Event::Chord(notes) => notes,
+        Event::Rest(_) => &[],
+    }
+}
+
+/// MuseScore stores sounding pitches; the model's are written.
+fn event_to_beat(event: &Event, transposition: Transposition) -> OptBeat {
     let (notes, duration) = match event {
         Event::Rest(rest) => (Vec::new(), rest.duration),
-        Event::Note(note) => (vec![note_to_optimized(note)], note.duration),
+        Event::Note(note) => (vec![note_to_optimized(note, transposition)], note.duration),
         Event::Chord(notes) => (
-            notes.iter().map(note_to_optimized).collect(),
+            notes
+                .iter()
+                .map(|n| note_to_optimized(n, transposition))
+                .collect(),
             notes.first().map(|n| n.duration).unwrap_or_default(),
         ),
     };
@@ -280,7 +728,9 @@ fn event_to_beat(event: &Event) -> OptBeat {
         notes,
         events: Vec::new(),
         dynamic: None,
-        slur: None,
+        slur: event_notes(event)
+            .first()
+            .and_then(|note| slur_to_optimized(note.slur)),
         lyric: None,
         beam_group: None,
         tuplet: None,
@@ -288,6 +738,7 @@ fn event_to_beat(event: &Event) -> OptBeat {
         grace_notes: Vec::new(),
         cue: false,
         chord: None,
+        fermata: matches!(event, Event::Rest(rest) if rest.fermata),
         gp_empty: false,
         gp_rest: matches!(event, Event::Rest(_)),
         gp_vibrato: false,
@@ -305,26 +756,28 @@ fn event_to_beat(event: &Event) -> OptBeat {
     }
 }
 
-/// A [`Tie::StartStop`] note (tied to both neighbours) can't be represented
-/// - the optimized model only tracks one tie direction per note - so it's
-///   written as `Start`, keeping the tie going forward and dropping the
-///   incoming tie from the previous note.
-fn note_to_optimized(note: &Note) -> OptNote {
+fn note_to_optimized(note: &Note, transposition: Transposition) -> OptNote {
     OptNote {
-        pitch: Some(pitch_to_optimized(note.pitch)),
-        string: None,
-        fret: None,
+        pitch: Some(pitch_to_optimized(transposition.sounding(note.pitch))),
+        string: note.tab.map(|tab| tab.string),
+        fret: note.tab.map(|tab| tab.fret),
         tie: match note.tie {
-            Tie::Start | Tie::StartStop => Some(TieType::Start),
+            Tie::Start => Some(TieType::Start),
             Tie::Stop => Some(TieType::End),
+            Tie::StartStop => Some(TieType::Continue),
             Tie::None => None,
         },
         techniques: Vec::new(),
-        ornaments: Vec::new(),
-        articulations: Vec::new(),
+        ornaments: note.ornaments.iter().map(ornament_to_optimized).collect(),
+        articulations: note
+            .articulations
+            .iter()
+            .map(articulation_to_optimized)
+            .chain(note.fermata.then_some(OptArticulation::Fermata))
+            .collect(),
         left_finger: None,
         right_finger: None,
-        notehead: None,
+        notehead: notehead_to_optimized(note.notehead),
         stem: None,
         accidental: None,
         arpeggiate: None,
@@ -345,392 +798,10 @@ fn note_to_optimized(note: &Note) -> OptNote {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Raw-MSCX extras (see `crate::mscx`)
-// ---------------------------------------------------------------------------
-
-/// Written note length in 1/`WHOLE_TICKS` of a whole note - fine enough for
-/// a 64th with several dots. Only written values matter here: `guitarpro`
-/// writes no tuplets, and MuseScore computes positions from what's written.
-const WHOLE_TICKS: i64 = 1 << 12;
-
-fn written_ticks(duration: &Duration) -> i64 {
-    let mut addend = (WHOLE_TICKS as f64 * duration.base.quarter_length() / 4.0) as i64;
-    let mut total = addend;
-    for _ in 0..duration.dots {
-        addend /= 2;
-        total += addend;
-    }
-    total
-}
-
-fn event_ticks(event: &Event) -> i64 {
-    if is_grace(event) {
-        0
-    } else {
-        written_ticks(&event.duration())
-    }
-}
-
-fn is_grace(event: &Event) -> bool {
-    match event {
-        Event::Note(n) => n.grace,
-        Event::Chord(notes) => notes.first().is_some_and(|n| n.grace),
-        Event::Rest(_) => false,
-    }
-}
-
-fn fraction_text(ticks: i64) -> String {
-    fn gcd(a: i64, b: i64) -> i64 {
-        if b == 0 { a } else { gcd(b, a % b) }
-    }
-    let divisor = gcd(ticks.abs(), WHOLE_TICKS).max(1);
-    format!("{}/{}", ticks / divisor, WHOLE_TICKS / divisor)
-}
-
-/// A spanner's `<next>`/`<prev>` location, relative to its own position.
-/// MuseScore pairs a spanner's start and end elements by these, so they
-/// must match where the other element actually is.
-fn location_xml(tag: &str, measures: i64, ticks: i64, voices: i64) -> String {
-    let mut out = format!("<{tag}><location>");
-    if voices != 0 {
-        write!(out, "<voices>{voices}</voices>").ok();
-    }
-    if measures != 0 {
-        write!(out, "<measures>{measures}</measures>").ok();
-    }
-    if ticks != 0 {
-        write!(out, "<fractions>{}</fractions>", fraction_text(ticks)).ok();
-    }
-    write!(out, "</location></{tag}>").ok();
-    out
-}
-
-/// The voices of a measure in the order `guitarpro` writes them (by voice
-/// id, a later duplicate id replacing an earlier one - see `build_track`).
-fn ordered_voices(measure: Option<&Measure>) -> Vec<&Voice> {
-    let mut by_id: BTreeMap<u8, &Voice> = BTreeMap::new();
-    for voice in measure.map(|m| m.voices.as_slice()).unwrap_or_default() {
-        by_id.insert(voice.number.saturating_sub(1), voice);
-    }
-    by_id.into_values().collect()
-}
-
-/// Everything attached to an event, merged across a chord's notes (the
-/// model stores marks per note; MuseScore per chord).
-#[derive(Default)]
-struct EventMarks<'a> {
-    grace: bool,
-    fermata: bool,
-    articulations: Vec<&'a Articulation>,
-    ornaments: Vec<&'a Ornament>,
-    dynamic: Option<&'a Dynamic>,
-    wedge: Option<Wedge>,
-    chord_symbol: Option<&'a ChordSymbol>,
-}
-
-fn event_marks(event: &Event) -> EventMarks<'_> {
-    let mut marks = EventMarks {
-        chord_symbol: event.chord_symbol(),
-        ..EventMarks::default()
-    };
-    let notes: &[Note] = match event {
-        Event::Note(n) => std::slice::from_ref(n),
-        Event::Chord(notes) => notes,
-        Event::Rest(rest) => {
-            marks.fermata = rest.fermata;
-            &[]
-        }
-    };
-    for note in notes {
-        marks.grace |= note.grace;
-        marks.fermata |= note.fermata;
-        for a in &note.articulations {
-            if !marks.articulations.contains(&a) {
-                marks.articulations.push(a);
-            }
-        }
-        for o in &note.ornaments {
-            if !marks.ornaments.contains(&o) {
-                marks.ornaments.push(o);
-            }
-        }
-        marks.dynamic = marks.dynamic.or(note.dynamic.as_ref());
-        marks.wedge = marks.wedge.or(note.wedge);
-    }
-    marks
-}
-
-fn beat_plan(event: &Event) -> BeatPlan {
-    let marks = event_marks(event);
-    let mut plan = BeatPlan::default();
-
-    if let Some(symbol) = marks.chord_symbol {
-        plan.before.push_str(&harmony_xml(symbol));
-    }
-    if let Some(dynamic) = marks.dynamic {
-        plan.before.push_str(&dynamic_xml(dynamic));
-    }
-    if marks.fermata {
-        plan.before
-            .push_str("<Fermata><subtype>fermataAbove</subtype></Fermata>\n");
-    }
-
-    // Grace notes are only meaningful on a chord; the model doesn't record
-    // a slash, so the unslashed appoggiatura is used.
-    if marks.grace && !matches!(event, Event::Rest(_)) {
-        plan.inside.push_str("<appoggiatura/>\n");
-    }
-    for articulation in marks.articulations {
-        match articulation_to_mscx(articulation) {
-            ArticulationMark::Symbol(symbol) => writeln!(
-                plan.inside,
-                "<Articulation><subtype>{}</subtype></Articulation>",
-                xml_escape(&symbol)
-            )
-            .ok(),
-            ArticulationMark::ChordLine(kind) => writeln!(
-                plan.inside,
-                "<ChordLine><subtype>{kind}</subtype></ChordLine>"
-            )
-            .ok(),
-            ArticulationMark::Breath(symbol) => {
-                writeln!(plan.after, "<Breath><symbol>{symbol}</symbol></Breath>").ok()
-            }
-        };
-    }
-    for ornament in marks.ornaments {
-        if let Ornament::Tremolo(strokes) = ornament {
-            writeln!(
-                plan.inside,
-                "<Tremolo><subtype>{}</subtype></Tremolo>",
-                tremolo_subtype(*strokes)
-            )
-            .ok();
-        } else if let Some(symbol) = ornament_symbol(ornament) {
-            writeln!(
-                plan.inside,
-                "<Ornament><subtype>{}</subtype></Ornament>",
-                xml_escape(symbol)
-            )
-            .ok();
-        }
-    }
-    if matches!(event, Event::Rest(_)) {
-        plan.inside.clear();
-    }
-    plan
-}
-
-fn harmony_xml(symbol: &ChordSymbol) -> String {
-    if symbol.kind == ChordKind::NoChord {
-        return "<Harmony><name>N.C.</name></Harmony>\n".to_string();
-    }
-    let mut out = format!("<Harmony><root>{}</root>", tpc_from_root(symbol.root));
-    let suffix = symbol.kind.suffix();
-    if !suffix.is_empty() {
-        write!(out, "<name>{}</name>", xml_escape(suffix)).ok();
-    }
-    if let Some(bass) = symbol.bass {
-        write!(out, "<base>{}</base>", tpc_from_root(bass)).ok();
-    }
-    out.push_str("</Harmony>\n");
-    out
-}
-
-fn dynamic_xml(dynamic: &Dynamic) -> String {
-    let name = dynamic_name(dynamic);
-    if is_mscx_dynamic_subtype(name) {
-        match dynamic_velocity(name) {
-            Some(velocity) => format!(
-                "<Dynamic><subtype>{name}</subtype><velocity>{velocity}</velocity></Dynamic>\n"
-            ),
-            None => format!("<Dynamic><subtype>{name}</subtype></Dynamic>\n"),
-        }
-    } else {
-        format!(
-            "<Dynamic><subtype>other-dynamics</subtype><text>{}</text></Dynamic>\n",
-            xml_escape(name)
-        )
-    }
-}
-
-fn barline_xml(measure: Option<&Measure>) -> String {
-    let Some(MscxBarline {
-        subtype,
-        span,
-        visible,
-    }) = measure.and_then(|m| barline_to_mscx(m.barline.kind))
-    else {
-        return String::new();
-    };
-    let mut out = format!("<BarLine><subtype>{subtype}</subtype>");
-    if let Some((from, to)) = span {
-        write!(out, "<spanFrom>{from}</spanFrom><spanTo>{to}</spanTo>").ok();
-    }
-    if !visible {
-        out.push_str("<visible>0</visible>");
-    }
-    out.push_str("</BarLine>\n");
-    out
-}
-
-fn navigation_xml(measure: Option<&Measure>) -> String {
-    let marks = measure.map(|m| m.navigation.as_slice()).unwrap_or_default();
-    marks
+/// A part in a percussion clef is a drum set.
+fn is_drum_part(part: &Part) -> bool {
+    part.measures
         .iter()
-        .map(|&navigation| match navigation_to_mscx(navigation) {
-            NavigationMark::Marker { label, text } => {
-                format!("<Marker><text>{text}</text><label>{label}</label></Marker>\n")
-            }
-            NavigationMark::Jump {
-                text,
-                jump_to,
-                play_until,
-                continue_at,
-            } => format!(
-                "<Jump><text>{text}</text><jumpTo>{jump_to}</jumpTo><playUntil>{play_until}</playUntil><continueAt>{continue_at}</continueAt></Jump>\n"
-            ),
-        })
-        .collect()
-}
-
-fn build_plan(score: &Score, measure_count: usize) -> Plan {
-    let mut plan = Plan::default();
-    for part in &score.parts {
-        let measures = (0..measure_count)
-            .map(|index| {
-                let measure = part.measures.get(index);
-                let voices = ordered_voices(measure);
-                // `guitarpro` writes a single measure-rest voice for a
-                // measure with no voices, which still gets the barline.
-                let mut voice_plans: Vec<VoicePlan> = voices
-                    .iter()
-                    .map(|voice| VoicePlan {
-                        beats: voice.events.iter().map(beat_plan).collect(),
-                        ..VoicePlan::default()
-                    })
-                    .collect();
-                if voice_plans.is_empty() {
-                    voice_plans.push(VoicePlan::default());
-                }
-                voice_plans[0].tail.push_str(&barline_xml(measure));
-                MeasurePlan {
-                    head: String::new(),
-                    voices: voice_plans,
-                }
-            })
-            .collect();
-        plan.staves.push(measures);
-    }
-    for (index, part) in score.parts.iter().enumerate() {
-        plan_hairpins(part, &mut plan.staves[index]);
-    }
-    if let Some(first_staff) = plan.staves.first_mut() {
-        plan_system_elements(score, first_staff);
-    }
-    plan
-}
-
-/// Pairs each hairpin start with the next `Stop` in the same voice (by voice
-/// number, across barlines): the start element goes before the first
-/// chord, the end element right after the last one. An unterminated
-/// hairpin (or a stray `Stop`) is dropped.
-fn plan_hairpins(part: &Part, staff: &mut [MeasurePlan]) {
-    struct Open {
-        location: (usize, usize, usize),
-        ticks: i64,
-        subtype: u8,
-    }
-    let mut open: HashMap<u8, Open> = HashMap::new();
-    for (m, measure) in part.measures.iter().enumerate().take(staff.len()) {
-        for (v, voice) in ordered_voices(Some(measure)).into_iter().enumerate() {
-            let mut ticks = 0i64;
-            for (b, event) in voice.events.iter().enumerate() {
-                let start = ticks;
-                ticks += event_ticks(event);
-                match event_marks(event).wedge {
-                    Some(Wedge::Stop) => {
-                        let Some(o) = open.remove(&voice.number) else {
-                            continue;
-                        };
-                        let (sm, sv, sb) = o.location;
-                        let measures = (m - sm) as i64;
-                        let fractions = ticks - o.ticks;
-                        let voices = v as i64 - sv as i64;
-                        staff[sm].voices[sv].beats[sb].before.push_str(&format!(
-                            "<Spanner type=\"HairPin\"><HairPin><subtype>{}</subtype></HairPin>{}</Spanner>\n",
-                            o.subtype,
-                            location_xml("next", measures, fractions, voices)
-                        ));
-                        staff[m].voices[v].beats[b].after.push_str(&format!(
-                            "<Spanner type=\"HairPin\">{}</Spanner>\n",
-                            location_xml("prev", -measures, -fractions, -voices)
-                        ));
-                    }
-                    Some(wedge) => {
-                        if let Some(subtype) = hairpin_subtype(wedge) {
-                            open.insert(
-                                voice.number,
-                                Open {
-                                    location: (m, v, b),
-                                    ticks: start,
-                                    subtype,
-                                },
-                            );
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-    }
-}
-
-/// Jumps/markers and voltas are system-wide: written once, into the first
-/// staff, from the first part that has each measure (like repeats).
-fn plan_system_elements(score: &Score, staff: &mut [MeasurePlan]) {
-    let mut time_signature = TimeSignature::default();
-    // Length (in ticks) MuseScore will have read by the end of each
-    // measure's first voice in the first staff.
-    let mut lengths = Vec::with_capacity(staff.len());
-    for index in 0..staff.len() {
-        if let Some(ts) = shared_measure(score, index).and_then(|m| m.attributes.time_signature) {
-            time_signature = ts;
-        }
-        let first_voice = score
-            .parts
-            .first()
-            .and_then(|p| ordered_voices(p.measures.get(index)).first().copied())
-            .filter(|v| !v.events.is_empty());
-        lengths.push(match first_voice {
-            Some(voice) => voice.events.iter().map(event_ticks).sum(),
-            None => {
-                WHOLE_TICKS * time_signature.beats as i64 / time_signature.beat_type.max(1) as i64
-            }
-        });
-    }
-
-    for index in 0..staff.len() {
-        let measure = shared_measure(score, index);
-        staff[index].head.push_str(&navigation_xml(measure));
-
-        let Some(ending) = measure.and_then(|m| m.barline.ending.as_ref()) else {
-            continue;
-        };
-        let end = (index + ending.measures.max(1) as usize - 1).min(staff.len() - 1);
-        let closed = ending.closed;
-        let numbers: Vec<String> = ending.numbers.iter().map(u8::to_string).collect();
-        let numbers = numbers.join(", ");
-        let measures = (end - index) as i64;
-        staff[index].voices[0].head.push_str(&format!(
-            "<Spanner type=\"Volta\"><Volta><endHookType>{}</endHookType><beginText>{numbers}.</beginText><endings>{numbers}</endings></Volta>{}</Spanner>\n",
-            u8::from(closed),
-            location_xml("next", measures, lengths[end], 0)
-        ));
-        staff[end].voices[0].tail.push_str(&format!(
-            "<Spanner type=\"Volta\">{}</Spanner>\n",
-            location_xml("prev", -measures, -lengths[end], 0)
-        ));
-    }
+        .find_map(|m| m.attributes.clef)
+        .is_some_and(|clef| clef == Clef::Percussion)
 }

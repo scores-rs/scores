@@ -34,7 +34,7 @@
   <div id="result"></div>
 
   <script type="module">
-    import init, { convert, list_formats } from "./pkg/scores_web.js";
+    import init, { convert_reporting, list_formats } from "./pkg/scores_web.js";
 
     const statusEl = document.getElementById("status");
     const resultEl = document.getElementById("result");
@@ -60,7 +60,9 @@
       const formats = JSON.parse(list_formats());
       for (const select of [fromEl, toEl]) {
         select.innerHTML = "";
-        for (const format of formats) {
+        // Read-only formats (Finale, Forte) can't be converted to.
+        const choices = select === toEl ? formats.filter((f) => f.writable) : formats;
+        for (const format of choices) {
           const option = document.createElement("option");
           option.value = format.id;
           option.textContent = `${format.name} (.${format.extensions[0]})`;
@@ -89,7 +91,10 @@
           const input = new Uint8Array(await file.arrayBuffer());
           const from = fromEl.value;
           const to = toEl.value;
-          const output = convert(input, from, to);
+          const conversion = convert_reporting(input, from, to);
+          const output = conversion.data;
+          const warnings = conversion.warnings;
+          conversion.free();
 
           const toFormat = formats.find((f) => f.id === to);
           const outName = file.name.replace(/\.[^.]+$/, "") + "." + (toFormat?.extensions[0] ?? to);
@@ -102,7 +107,10 @@
           link.textContent = `Download ${outName} (${output.length} bytes)`;
           resultEl.appendChild(link);
 
-          setStatus(`Converted ${file.name} (${from}) -> ${outName} (${to}).`);
+          const lost = warnings.length
+            ? "\n\nLost or approximated:\n" + warnings.map((w) => "  " + w).join("\n")
+            : "";
+          setStatus(`Converted ${file.name} (${from}) -> ${outName} (${to}).${lost}`);
         } catch (err) {
           setStatus(String(err), true);
         }

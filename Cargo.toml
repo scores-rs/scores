@@ -11,6 +11,8 @@ members = [
   "crates/scores-format-guitarpro",
   "crates/scores-format-musescore",
   "crates/scores-format-primus",
+  "crates/scores-format-finale",
+  "crates/scores-format-forte",
   "crates/scores-cli",
   "crates/scores-web",
 ]
@@ -18,17 +20,22 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-repository = "https://github.com/SimonIT/scores"
+repository = "https://github.com/scores-rs/scores"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+finale-scores = { git = "https://github.com/scores-rs/finale-scores.git" }
+forte-scores = { git = "https://github.com/scores-rs/forte-scores.git" }
+guitarpro = { git = "https://codeberg.org/slundi/scorelib.git" }
+mei-scores = { git = "https://github.com/scores-rs/mei-scores.git" }
 midly = "0.5"
 primus-scores = { git = "https://github.com/SimonIT/primus-scores.git" }
-quick-xml = "0.42"
 scores-core = { path = "crates/scores-core" }
 scores-format-abc = { path = "crates/scores-format-abc" }
 scores-format-chordpro = { path = "crates/scores-format-chordpro" }
+scores-format-finale = { path = "crates/scores-format-finale" }
+scores-format-forte = { path = "crates/scores-format-forte" }
 scores-format-guitarpro = { path = "crates/scores-format-guitarpro" }
 scores-format-mei = { path = "crates/scores-format-mei" }
 scores-format-midi = { path = "crates/scores-format-midi" }

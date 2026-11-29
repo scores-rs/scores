@@ -1,16 +1,26 @@
 //! Guitar Pro plugin, on top of the [`guitarpro`] crate's binary GP3/GP4/GP5
 //! reader/writer (its `model::legacy` object model). GP6 (`.gpx`) and GP7+
-//! (`.gp`) are a different, zip/XML-based format the same crate also
-//! supports, but are out of scope here; only the classic binary format is
-//! handled, and writing always produces GP5.
+//! (`.gp`) files, a different, zip/XML-based format, are read too (the
+//! crate imports them into the same object model; the kind of file is
+//! told from its content), adding track short names and named ornaments
+//! (upper/lower mordent, turn, inverted turn). Writing always produces GP5,
+//! so only the GP3/4/5 extensions are claimed.
 //!
 //! Guitar Pro is fundamentally tablature: a note is a `(string, fret)` pair
 //! played on a track's tuned strings, not a notated pitch. Mapping that onto
 //! [`scores_core::Pitch`] is exact in one direction (string+fret+tuning ->
 //! MIDI number, reimplementing the crate's own (private) `Note::real_value`)
-//! and a *choice* in the other (which string/fret plays a given pitch);
-//! this picks the highest string that can play each note in frets 0-24,
-//! falling back to the closest clamped fret if none can.
+//! and a *choice* in the other (which string/fret plays a given pitch).
+//! Each note's string and fret are read into
+//! [`Note::tab`](scores_core::Note::tab), and the track's tuning and capo
+//! into [`Part::tuning`](scores_core::Part::tuning) and
+//! [`Part::capo`](scores_core::Part::capo); all are written back. A note
+//! without a string of its own (or one the track can't play it on) goes
+//! on the highest string that can play it in frets 0-24, falling back to
+//! the closest clamped fret if none can.
+//! A transposing part is written at sounding pitch (notes, key signatures
+//! and chord diagrams), since tablature has no written pitch; it reads back
+//! as a concert-pitch part.
 //!
 //! Both of a measure's (up to 2) voices are read/written. Beyond pitches,
 //! rhythm, ties, key/time signatures and repeats, these round trip:
@@ -52,37 +62,88 @@
 //! - **Navigation** (GP5 only; GP3/4 have no such marks): segno, coda, fine,
 //!   D.C./D.S. (al fine/al coda) and "Da Coda" as to-coda. GP5's
 //!   "double coda"/"segno segno" variants read as their single
-//!   counterparts, and each sign can appear only once per song. A measure
-//!   holds at most one direction, so only its first navigation mark is
-//!   written.
+//!   counterparts, and each sign can appear only once per song (if
+//!   several measures carry the same one, `guitarpro` keeps the one
+//!   playback jumps to).
+//! - **Tempo**: the song's tempo and the tempo changes on beats (of any
+//!   track). The model changes tempo only at a measure's start, so a change
+//!   after a measure's first beat is read as starting the next measure.
+//!   Changes are written on the first track's first beat of their measure,
+//!   at most 255 BPM (a byte in the format).
+//! - **Instruments**: a track's General MIDI program is its channel's
+//!   (none for a drum track). On writing, each part gets its own channel,
+//!   never the drum channel (wrapping around after 15 parts), with its
+//!   program, or Guitar Pro's default steel-string guitar if it has none.
+//! - **Drum tracks** <-> parts in a percussion clef: a drum track's frets
+//!   are General MIDI drum keys (on strings tuned to 0), read as pitches
+//!   with those MIDI numbers and written back the same way, on the drum
+//!   channel.
+//! - **Slurs** <-> hammer-ons and pull-offs: Guitar Pro's flag leads from
+//!   its note to the next one (grace notes skipped), so a run of them reads
+//!   as one slur, and every note under a slur but its last is written with
+//!   the flag. One leading into a rest has nothing to land on and is
+//!   dropped; a chord's slur is on its first note.
+//! - **Dead notes** <-> cross noteheads, grace notes included, except on
+//!   drum tracks, where a cross is just a drum's notehead (and so isn't
+//!   kept). A tied-into note is never dead, since it only sustains.
+//! - **Credits**: subtitle, words (lyricist) and copyright. Artist, album,
+//!   date, tab writer and transcriber have no place in the model.
+//! - **Lyrics**: Guitar Pro has five lines, one per verse, each sung from
+//!   a starting measure on, one syllable per beat with notes of one track's
+//!   first voice (`Hel-lo` splits a word, `+` joins words on one beat,
+//!   trailing `_` holds a syllable on, `[...]` is a comment). Writing takes
+//!   the first part with lyrics; a beat passed over is written as `+` (or
+//!   `_` while a syllable is held).
+//! - **Rehearsal marks** <-> markers (every track's, like repeats).
+//! - **Text directions** <-> beat texts, on the first voice's beat at their
+//!   position (always above the staff).
+//! - **Technical marks**: left-hand fingerings (0 thumb to 4 little
+//!   finger), natural harmonics, and pick strokes as up-/down-bow marks.
+//! - **Arpeggios** <-> strums: a downstroke rolls the chord upwards (from
+//!   the lowest string), an upstroke downwards; a plain arpeggio is written
+//!   as a downstroke. The strum's speed isn't kept.
+//! - **Glissandos** <-> shift slides to the next note (legato slides, under
+//!   a slur, as a glissando plus slur). A chord's glissando is every one of
+//!   its notes' slide.
+//! - **Ottavas** <-> beats' 8va/8vb/15ma/15mb marks (GP5 only), a run of
+//!   beats under one mark being one ottava.
 //!
 //! Unsupported: fermatas and hairpins (the binary format has neither -
 //! "fade in" is a playback volume swell, not a notated crescendo), the
-//! other articulations/ornaments (tenuto, mordents, turns, ...), and the
-//! guitar-specific techniques with no equivalent in our model
-//! (`bend`/`harmonic`/shift and legato slides/`hammer`/`palm_mute`/
-//! `let_ring`/`ghost_note`/fingerings/chord diagrams' frets), which are
-//! dropped. "Dead"/muted notes are read as ordinary pitched notes.
+//! other articulations/ornaments (tenuto, mordents, turns, ...), other
+//! technical marks (string numbers, open/stopped marks), pedal marks and
+//! other lines, clefs, short names, arrangers, and the guitar-specific
+//! techniques with no equivalent in our model (bends, artificial/pinch/
+//! tapped harmonics, `palm_mute`, `let_ring`, `ghost_note`, right-hand
+//! fingerings, rasgueados, chord diagrams' frets), which are dropped.
+//! Noteheads other than a dead note's cross aren't kept. Multi-staff parts
+//! are written as one track per staff.
 //! Repeats/endings/barlines/navigation are shared by all tracks in Guitar
 //! Pro, so on writing the first part that has them wins.
+//!
+//! What a conversion drops or approximates is reported, per occurrence,
+//! through `read_reporting` (techniques, credits, notices, triplet feel, ... in
+//! the file) and `write_reporting` (marks, voices, tuplets, ... in the
+//! score that Guitar Pro can't hold).
 
 mod convert;
+mod lyrics;
 mod read;
 mod write;
 
-use scores_core::{Format, FormatReader, FormatWriter, Result, Score};
+use scores_core::{Format, FormatReader, FormatWriter, LossReport, Result, Score};
 
 pub struct GuitarProFormat;
 
 impl FormatReader for GuitarProFormat {
-    fn read(&self, data: &[u8]) -> Result<Score> {
-        read::read(data)
+    fn read_reporting(&self, data: &[u8], losses: &mut LossReport) -> Result<Score> {
+        read::read(data, losses)
     }
 }
 
 impl FormatWriter for GuitarProFormat {
-    fn write(&self, score: &Score) -> Result<Vec<u8>> {
-        write::write(score)
+    fn write_reporting(&self, score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+        write::write(score, losses)
     }
 }
 
@@ -103,10 +164,16 @@ impl Format for GuitarProFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use guitarpro::model::legacy::effects::HarmonicEffect;
     use scores_core::{
-        Articulation, Barline, BarlineType, ChordKind, ChordRoot, ChordSymbol, Duration, Dynamic,
-        Ending, Event, KeySignature, Measure, MeasureAttributes, Mode, Navigation, Note, NoteValue,
-        Ornament, Part, Pitch, Rest, Score, Step, Tempo, Tie, TimeSignature, Tuplet,
+        Arpeggio, Credits, Direction, Lyric, Placement, SpanEdge, Spanner, SpannerKind, Syllabic,
+        Technical,
+    };
+    use scores_core::{
+        Articulation, Barline, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Duration,
+        Dynamic, Ending, Event, KeySignature, Measure, MeasureAttributes, Mode, Navigation, Note,
+        NoteValue, Notehead, Ornament, Part, Pitch, Rest, Score, Slur, Step, Tempo, Tie,
+        TimeSignature, Tuplet,
     };
 
     fn quarter(step: Step, octave: i8) -> Note {
@@ -140,18 +207,22 @@ mod tests {
             .collect();
 
         Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
             title: Some("Scale".to_string()),
             composer: Some("Anon.".to_string()),
             parts: vec![Part {
+                capo: 0,
+                tuning: Vec::new(),
+                staves: 1,
+                short_name: None,
                 id: "P1".to_string(),
                 name: Some("Guitar".to_string()),
                 measures: vec![Measure::single_voice(
                     1,
                     MeasureAttributes {
-                        time_signature: Some(TimeSignature {
-                            beats: 4,
-                            beat_type: 4,
-                        }),
+                        lower_clefs: Vec::new(),
+                        time_signature: Some(TimeSignature::new(4, 4)),
                         key_signature: Some(KeySignature {
                             fifths: 0,
                             mode: Mode::Major,
@@ -161,6 +232,7 @@ mod tests {
                     },
                     events,
                 )],
+                instrument: Default::default(),
             }],
         }
     }
@@ -172,6 +244,43 @@ mod tests {
         song.read_gp5(&bytes)
             .expect("guitarpro should parse what we wrote");
         assert_eq!(song.name, "Scale");
+    }
+
+    #[test]
+    fn non_ascii_track_names_round_trip() {
+        let mut score = scale_score();
+        score.parts[0].name = Some("Flöte".to_string());
+        let reread = round_trip(&score);
+        assert_eq!(reread.parts[0].name.as_deref(), Some("Flöte"));
+        assert_eq!(first_voice(&reread, 0).len(), 4);
+    }
+
+    #[test]
+    fn transposing_part_is_written_at_sounding_pitch() {
+        let mut score = scale_score();
+        // Written D major on a B-flat instrument: C4 sounds B-flat 3.
+        score.parts[0].instrument.transposition = scores_core::Transposition::from_chromatic(-2);
+        score.parts[0].measures[0].attributes.key_signature = Some(KeySignature {
+            fifths: 2,
+            mode: Mode::Major,
+        });
+        let reread = round_trip(&score);
+        assert!(reread.parts[0].instrument.transposition.is_none());
+        assert_eq!(
+            reread.parts[0].measures[0].attributes.key_signature,
+            Some(KeySignature {
+                fifths: 0,
+                mode: Mode::Major,
+            })
+        );
+        let keys: Vec<i32> = first_voice(&reread, 0)
+            .iter()
+            .map(|e| match e {
+                Event::Note(n) => n.pitch.to_midi_number(),
+                _ => panic!("expected a note"),
+            })
+            .collect();
+        assert_eq!(keys, [58, 60, 62, 63]);
     }
 
     #[test]
@@ -257,6 +366,7 @@ mod tests {
             Tie::None,
         ))];
         score.parts[0].measures[0].voices.push(scores_core::Voice {
+            staff: 0,
             number: 2,
             events: bass_events,
         });
@@ -429,7 +539,52 @@ mod tests {
         score.parts[0].measures[0].voices[0].events = expected.clone();
 
         let reread = round_trip(&score);
-        assert_eq!(first_voice(&reread, 0), expected.as_slice());
+        // The strings and frets the writer picked aren't the point here.
+        let mut events = first_voice(&reread, 0).to_vec();
+        for note in events.iter_mut().flat_map(Event::notes_mut) {
+            note.tab = None;
+        }
+        assert_eq!(events, expected);
+    }
+
+    #[test]
+    fn tablature_tuning_and_capo_round_trip() {
+        let mut score = scale_score();
+        // Drop D, capo on the 2nd fret.
+        let tuning: Vec<Pitch> = [64, 59, 55, 50, 45, 38]
+            .into_iter()
+            .map(|midi| Pitch::from_midi_number(midi, false))
+            .collect();
+        score.parts[0].tuning = tuning.clone();
+        score.parts[0].capo = 2;
+        // E4 on the B string's 5th fret (not the open high E), and D2 on
+        // the open low string.
+        let mut e = quarter(Step::E, 4);
+        e.tab = Some(scores_core::TabPosition { string: 2, fret: 5 });
+        let mut d = Note::new(
+            Pitch::new(Step::D, 0, 2),
+            Duration::new(NoteValue::Quarter),
+            Tie::None,
+        );
+        d.tab = Some(scores_core::TabPosition { string: 6, fret: 0 });
+        let events = vec![
+            Event::Note(e),
+            Event::Note(d),
+            Event::Rest(Rest::new(Duration::new(NoteValue::Half))),
+        ];
+        score.parts[0].measures[0].voices[0].events = events.clone();
+        let mut losses = LossReport::new();
+        let bytes = GuitarProFormat
+            .write_reporting(&score, &mut losses)
+            .unwrap();
+        assert_eq!(
+            losses.get("tablature positions the track can't play, placed anew"),
+            0
+        );
+        let reread = GuitarProFormat.read(&bytes).unwrap();
+        assert_eq!(reread.parts[0].tuning, tuning);
+        assert_eq!(reread.parts[0].capo, 2);
+        assert_eq!(first_voice(&reread, 0), events.as_slice());
     }
 
     #[test]
@@ -582,14 +737,657 @@ mod tests {
     }
 
     #[test]
-    fn only_the_first_navigation_mark_of_a_measure_is_written() {
+    fn all_navigation_marks_of_a_measure_round_trip() {
         let mut score = scale_score();
         score.parts[0].measures[0].navigation = vec![Navigation::Segno, Navigation::ToCoda];
         let bytes = GuitarProFormat.write(&score).unwrap();
         let reread = GuitarProFormat.read(&bytes).unwrap();
         assert_eq!(
             reread.parts[0].measures[0].navigation,
-            vec![Navigation::Segno]
+            vec![Navigation::Segno, Navigation::ToCoda]
+        );
+    }
+
+    /// The scale score repeated over `count` measures.
+    fn scale_measures(count: usize) -> Score {
+        let mut score = scale_score();
+        let first = score.parts[0].measures[0].clone();
+        for i in 1..count {
+            let mut measure = first.clone();
+            measure.number = (i + 1) as u32;
+            measure.attributes = MeasureAttributes::default();
+            score.parts[0].measures.push(measure);
+        }
+        score
+    }
+
+    fn tempos(score: &Score) -> Vec<Option<f32>> {
+        score.parts[0]
+            .measures
+            .iter()
+            .map(|m| m.attributes.tempo.map(|t| t.bpm))
+            .collect()
+    }
+
+    #[test]
+    fn tempo_changes_round_trip() {
+        let mut score = scale_measures(5);
+        score.parts[0].measures[0].attributes.tempo = Some(Tempo { bpm: 96.0 });
+        score.parts[0].measures[2].attributes.tempo = Some(Tempo { bpm: 72.0 });
+        // The same tempo again is no change.
+        score.parts[0].measures[3].attributes.tempo = Some(Tempo { bpm: 72.0 });
+        // Beyond what a GP tempo change can hold.
+        score.parts[0].measures[4].attributes.tempo = Some(Tempo { bpm: 300.0 });
+        let back = round_trip(&score);
+        assert_eq!(
+            tempos(&back),
+            vec![Some(96.0), None, Some(72.0), None, Some(255.0)]
+        );
+    }
+
+    #[test]
+    fn a_tempo_change_inside_a_measure_starts_the_next_one() {
+        let bytes = GuitarProFormat.write(&scale_measures(3)).unwrap();
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        song.tracks[0].measures[0].voices[0].beats[2]
+            .effect
+            .mix_table_change = Some(guitarpro::model::legacy::mix_table::MixTableChange {
+            tempo: Some(guitarpro::model::legacy::mix_table::MixTableItem {
+                value: 80,
+                ..Default::default()
+            }),
+            hide_tempo: false,
+            ..Default::default()
+        });
+        let bytes = song.write((5, 0, 0), None).unwrap();
+        let back = GuitarProFormat.read(&bytes).unwrap();
+        assert_eq!(tempos(&back), vec![Some(120.0), Some(80.0), None]);
+    }
+
+    #[test]
+    fn instruments_round_trip_on_their_own_melodic_channels() {
+        let mut score = scale_score();
+        let template = score.parts[0].clone();
+        score.parts = (0..11u8)
+            .map(|i| {
+                let mut part = template.clone();
+                part.id = format!("P{}", i + 1);
+                part.instrument.midi_program = Some(40 + i);
+                part
+            })
+            .collect();
+        score.parts[0].instrument.midi_program = None;
+
+        let bytes = GuitarProFormat.write(&score).unwrap();
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        // Channels 1-9 and 11-12 in turn, skipping 10 (the drum kit's).
+        let programs: Vec<i32> = song.channels[..12].iter().map(|c| c.instrument).collect();
+        // Unset: Guitar Pro's default, a steel-string guitar.
+        assert_eq!(
+            programs,
+            vec![25, 41, 42, 43, 44, 45, 46, 47, 48, 25, 49, 50]
+        );
+        assert!(song.tracks.iter().all(|t| !t.percussion_track));
+
+        let back = GuitarProFormat.read(&bytes).unwrap();
+        let read: Vec<Option<u8>> = back
+            .parts
+            .iter()
+            .map(|p| p.instrument.midi_program)
+            .collect();
+        let mut expected: Vec<Option<u8>> = (0..11u8).map(|i| Some(40 + i)).collect();
+        expected[0] = Some(25);
+        assert_eq!(read, expected);
+    }
+
+    #[test]
+    fn drum_parts_round_trip_as_drum_tracks() {
+        let key = |midi: i32| {
+            Note::new(
+                Pitch::from_midi_number(midi, false),
+                Duration::new(NoteValue::Quarter),
+                Tie::None,
+            )
+        };
+        let mut score = scale_score();
+        score.parts[0].instrument.midi_program = Some(29);
+        let mut drums = score.parts[0].clone();
+        drums.id = "P2".to_string();
+        drums.name = Some("Drums".to_string());
+        drums.instrument.midi_program = None;
+        drums.measures[0].attributes.clef = Some(Clef::Percussion);
+        // Bass drum, snare, bass drum + closed hi-hat, crash: keys far
+        // beyond a guitar's frets.
+        drums.measures[0].voices[0].events = vec![
+            Event::Note(key(36)),
+            Event::Note(key(38)),
+            Event::Chord(vec![key(36), key(42)]),
+            Event::Note(key(49)),
+        ];
+        score.parts.push(drums);
+
+        let bytes = GuitarProFormat.write(&score).unwrap();
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        let track = &song.tracks[1];
+        assert!(track.percussion_track);
+        assert_eq!(song.channels[track.channel_index].channel, 9);
+        assert!(track.strings.iter().all(|&(_, tuning)| tuning == 0));
+        assert!(!song.tracks[0].percussion_track);
+
+        let back = GuitarProFormat.read(&bytes).unwrap();
+        let keys: Vec<Vec<i32>> = back.parts[1].measures[0].voices[0]
+            .events
+            .iter()
+            .map(|e| match e {
+                Event::Note(n) => vec![n.pitch.to_midi_number()],
+                Event::Chord(notes) => {
+                    let mut keys: Vec<i32> =
+                        notes.iter().map(|n| n.pitch.to_midi_number()).collect();
+                    keys.sort_unstable();
+                    keys
+                }
+                Event::Rest(_) => Vec::new(),
+            })
+            .collect();
+        assert_eq!(keys, vec![vec![36], vec![38], vec![36, 42], vec![49]]);
+        assert_eq!(
+            back.parts[1].measures[0].attributes.clef,
+            Some(Clef::Percussion)
+        );
+        assert_eq!(back.parts[1].instrument.midi_program, None);
+        assert_eq!(back.parts[0].measures[0].attributes.clef, None);
+        assert_eq!(back.parts[0].instrument.midi_program, Some(29));
+    }
+
+    #[test]
+    fn dead_notes_round_trip_as_cross_noteheads() {
+        let cross = |mut note: Note| {
+            note.notehead = Notehead::Cross;
+            note
+        };
+        let mut score = scale_score();
+        let mut grace = cross(quarter(Step::G, 4));
+        grace.grace = true;
+        let mut tied_from = cross(quarter(Step::E, 4));
+        tied_from.tie = Tie::Start;
+        let mut tied_into = cross(quarter(Step::E, 4));
+        tied_into.tie = Tie::Stop;
+        score.parts[0].measures[0].voices[0].events = vec![
+            Event::Note(cross(quarter(Step::C, 4))),
+            Event::Chord(vec![quarter(Step::D, 4), cross(quarter(Step::A, 4))]),
+            Event::Note(grace),
+            Event::Note(tied_from),
+            Event::Note(tied_into),
+        ];
+        // On a drum track a cross is the drum's own notehead, not a mute.
+        let mut drums = score.parts[0].clone();
+        drums.id = "P2".to_string();
+        drums.measures[0].attributes.clef = Some(Clef::Percussion);
+        drums.measures[0].voices[0].events = vec![Event::Note(cross(Note::new(
+            Pitch::from_midi_number(42, false),
+            Duration::new(NoteValue::Whole),
+            Tie::None,
+        )))];
+        score.parts.push(drums);
+
+        let bytes = GuitarProFormat.write(&score).unwrap();
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        let drum_note = &song.tracks[1].measures[0].voices[0].beats[0].notes[0];
+        assert!(matches!(drum_note.kind, guitarpro::NoteType::Normal));
+
+        let back = GuitarProFormat.read(&bytes).unwrap();
+        let heads: Vec<(Notehead, bool)> = first_voice(&back, 0)
+            .iter()
+            .flat_map(|e| match e {
+                Event::Note(n) => vec![(n.notehead, n.grace)],
+                Event::Chord(notes) => {
+                    let mut notes: Vec<&Note> = notes.iter().collect();
+                    notes.sort_by_key(|n| n.pitch.to_midi_number());
+                    notes.iter().map(|n| (n.notehead, n.grace)).collect()
+                }
+                Event::Rest(_) => Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            vec![
+                (Notehead::Cross, false),
+                (Notehead::Normal, false),
+                (Notehead::Cross, false),
+                (Notehead::Cross, true),
+                (Notehead::Cross, false),
+                // Tied into: it only sustains, so it isn't dead.
+                (Notehead::Normal, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn slurs_round_trip_as_hammer_ons() {
+        let slurred = |step, slur| {
+            let mut note = quarter(step, 4);
+            note.slur = slur;
+            Event::Note(note)
+        };
+        let mut chord = vec![quarter(Step::C, 5), quarter(Step::E, 5)];
+        chord[0].slur = Slur::Stop;
+        let mut score = scale_measures(2);
+        // C-D under one slur, E-F | G across the barline (F ending one
+        // and starting the next), then G to a chord.
+        score.parts[0].measures[0].voices[0].events = vec![
+            slurred(Step::C, Slur::Start),
+            slurred(Step::D, Slur::Stop),
+            slurred(Step::E, Slur::Start),
+            slurred(Step::F, Slur::None),
+        ];
+        score.parts[0].measures[1].voices[0].events = vec![
+            slurred(Step::G, Slur::StopStart),
+            Event::Chord(chord),
+            slurred(Step::A, Slur::None),
+            slurred(Step::B, Slur::None),
+        ];
+
+        let bytes = GuitarProFormat.write(&score).unwrap();
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        let hammers: Vec<bool> = song.tracks[0]
+            .measures
+            .iter()
+            .flat_map(|m| &m.voices[0].beats)
+            .map(|b| b.notes.iter().any(|n| n.effect.hammer))
+            .collect();
+        assert_eq!(
+            hammers,
+            vec![true, false, true, true, true, false, false, false]
+        );
+
+        let back = GuitarProFormat.read(&bytes).unwrap();
+        let slurs: Vec<Slur> = (0..2)
+            .flat_map(|m| first_voice(&back, m))
+            .map(|e| match e {
+                Event::Note(n) => n.slur,
+                Event::Chord(notes) => notes
+                    .iter()
+                    .find(|n| n.slur != Slur::None)
+                    .map_or(Slur::None, |n| n.slur),
+                Event::Rest(_) => Slur::None,
+            })
+            .collect();
+        // E-F-G-chord is one hammer-on run, so one slur.
+        assert_eq!(
+            slurs,
+            vec![
+                Slur::Start,
+                Slur::Stop,
+                Slur::Start,
+                Slur::None,
+                Slur::None,
+                Slur::Stop,
+                Slur::None,
+                Slur::None,
+            ]
+        );
+    }
+
+    fn reported_write(score: &Score) -> (Vec<u8>, LossReport) {
+        let mut losses = LossReport::new();
+        let bytes = GuitarProFormat.write_reporting(score, &mut losses).unwrap();
+        (bytes, losses)
+    }
+
+    fn reported_read(bytes: &[u8]) -> LossReport {
+        let mut losses = LossReport::new();
+        GuitarProFormat.read_reporting(bytes, &mut losses).unwrap();
+        losses
+    }
+
+    #[test]
+    fn a_plain_score_loses_nothing() {
+        let (bytes, losses) = reported_write(&scale_measures(3));
+        assert!(losses.is_empty(), "{losses}");
+        let losses = reported_read(&bytes);
+        assert!(losses.is_empty(), "{losses}");
+    }
+
+    #[test]
+    fn reports_what_writing_drops() {
+        let mut score = scale_measures(2);
+        let events = &mut score.parts[0].measures[0].voices[0].events;
+        let Event::Note(note) = &mut events[0] else {
+            panic!("expected a note")
+        };
+        note.fermata = true;
+        note.wedge = Some(scores_core::Wedge::CrescendoStart);
+        note.articulations.push(Articulation::Tenuto);
+        // C8: above the high E string's 24th fret.
+        let Event::Note(note) = &mut events[1] else {
+            panic!("expected a note")
+        };
+        note.pitch = Pitch::new(Step::C, 0, 8);
+        // A grace note before a rest.
+        let mut grace = quarter(Step::D, 4);
+        grace.grace = true;
+        events[2] = Event::Note(grace);
+        events.insert(3, Event::Rest(Rest::new(Duration::new(NoteValue::Quarter))));
+        events.truncate(4);
+        // A third voice.
+        let voice = score.parts[0].measures[0].voices[0].clone();
+        for number in [2, 3] {
+            score.parts[0].measures[0].voices.push(scores_core::Voice {
+                number,
+                ..voice.clone()
+            });
+        }
+        score.parts[0].measures[1].attributes.tempo = Some(Tempo { bpm: 300.0 });
+
+        let (_, losses) = reported_write(&score);
+        // Each in both written voices; the third's are lost with it.
+        assert_eq!(losses.get("fermatas"), 2, "{losses}");
+        assert_eq!(losses.get("hairpins"), 2, "{losses}");
+        assert_eq!(
+            losses.get("articulations without a Guitar Pro equivalent"),
+            2,
+            "{losses}"
+        );
+        assert_eq!(losses.get("notes beyond fret 24, clamped"), 2, "{losses}");
+        assert_eq!(losses.get("grace notes before a rest"), 2, "{losses}");
+        assert_eq!(losses.get("extra voices"), 1, "{losses}");
+        assert_eq!(
+            losses.get("tempo changes above 255 BPM, clamped"),
+            1,
+            "{losses}"
+        );
+    }
+
+    #[test]
+    fn reports_unsupported_tuplets_and_dynamics() {
+        let mut score = scale_score();
+        let duplet = Duration {
+            base: NoteValue::Eighth,
+            dots: 0,
+            tuplet: Some(Tuplet {
+                actual: 2,
+                normal: 3,
+            }),
+        };
+        let triplet = Duration {
+            tuplet: Some(Tuplet {
+                actual: 3,
+                normal: 2,
+            }),
+            ..duplet
+        };
+        let mut events = Vec::new();
+        for duration in [duplet, duplet, triplet, triplet, triplet] {
+            let mut note = quarter(Step::E, 4);
+            note.duration = duration;
+            events.push(Event::Note(note));
+        }
+        let Event::Note(first) = &mut events[0] else {
+            unreachable!()
+        };
+        first.dynamic = Some(Dynamic::Sfz);
+        let Event::Note(second) = &mut events[1] else {
+            unreachable!()
+        };
+        // Guitar Pro's starting level.
+        second.dynamic = Some(Dynamic::F);
+        score.parts[0].measures[0].voices[0].events = events;
+
+        let (_, losses) = reported_write(&score);
+        assert_eq!(
+            losses.get("tuplets without a Guitar Pro equivalent"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(
+            losses.get("sf and fp dynamics, written as velocity changes"),
+            1
+        );
+        assert_eq!(losses.get("dynamics repeating the current level"), 1);
+    }
+
+    #[test]
+    fn reports_what_reading_drops() {
+        let (bytes, _) = reported_write(&scale_measures(2));
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        song.artist = "The Band".to_string();
+        song.album = "Live".to_string();
+        let beats = &mut song.tracks[0].measures[0].voices[0].beats;
+        let effect = &mut beats[1].notes[0].effect;
+        effect.palm_mute = true;
+        effect.right_hand_finger = guitarpro::Fingering::Index;
+        beats[2].notes[0].effect.let_ring = true;
+        beats[3].notes[0].effect.harmonic = Some(HarmonicEffect {
+            kind: guitarpro::HarmonicType::Pinch,
+            ..HarmonicEffect::default()
+        });
+        let bytes = song.write((5, 0, 0), None).unwrap();
+
+        let losses = reported_read(&bytes);
+        assert_eq!(
+            losses.get("credits beyond title, subtitle, composer, lyricist and copyright"),
+            2,
+            "{losses}"
+        );
+        assert_eq!(losses.get("palm mutes"), 1, "{losses}");
+        assert_eq!(losses.get("let ring marks"), 1, "{losses}");
+        assert_eq!(losses.get("right-hand fingerings"), 1, "{losses}");
+        assert_eq!(
+            losses.get("harmonics other than natural ones"),
+            1,
+            "{losses}"
+        );
+    }
+
+    fn note_mut(score: &mut Score, measure: usize, index: usize) -> &mut Note {
+        match &mut score.parts[0].measures[measure].voices[0].events[index] {
+            Event::Note(note) => note,
+            Event::Chord(notes) => &mut notes[0],
+            Event::Rest(_) => panic!("expected a note"),
+        }
+    }
+
+    fn note_at(score: &Score, measure: usize, index: usize) -> &Note {
+        &first_voice(score, measure)[index].notes()[0]
+    }
+
+    fn lyric(verse: u8, text: &str, syllabic: Syllabic, extend: bool) -> Lyric {
+        Lyric {
+            verse,
+            text: text.to_string(),
+            syllabic,
+            extend,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn credits_lyrics_rehearsal_marks_and_texts_round_trip() {
+        let mut score = scale_measures(3);
+        score.credits = Credits {
+            subtitle: Some("Live".to_string()),
+            lyricist: Some("A. Poet".to_string()),
+            arranger: None,
+            copyright: Some("(c) 2026".to_string()),
+        };
+        // Lyrics skip the rest.
+        score.parts[0].measures[0].voices[0].events[2] =
+            Event::Rest(Rest::new(Duration::new(NoteValue::Quarter)));
+        note_mut(&mut score, 0, 0)
+            .lyrics
+            .push(lyric(1, "Hel", Syllabic::Begin, false));
+        note_mut(&mut score, 0, 1)
+            .lyrics
+            .push(lyric(1, "lo", Syllabic::End, true));
+        note_mut(&mut score, 1, 0)
+            .lyrics
+            .push(lyric(1, "my dear", Syllabic::Single, false));
+        // A second verse from the third measure on.
+        note_mut(&mut score, 2, 1)
+            .lyrics
+            .push(lyric(2, "la", Syllabic::Single, false));
+        score.parts[0].measures[1].rehearsal_mark = Some("A".to_string());
+        score.parts[0].measures[1].directions.push(Direction {
+            position: 1.0,
+            text: "dolce".to_string(),
+            placement: Placement::Above,
+            staff: 0,
+        });
+
+        let (bytes, losses) = reported_write(&score);
+        assert!(losses.is_empty(), "{losses}");
+        let losses = reported_read(&bytes);
+        assert!(losses.is_empty(), "{losses}");
+        let reread = GuitarProFormat.read(&bytes).unwrap();
+        assert_eq!(reread.credits, score.credits);
+        let lyrics = |score: &Score| -> Vec<Vec<Lyric>> {
+            score.parts[0]
+                .measures
+                .iter()
+                .flat_map(|m| &m.voices[0].events)
+                .map(|e| {
+                    e.notes()
+                        .first()
+                        .map(|n| n.lyrics.clone())
+                        .unwrap_or_default()
+                })
+                .collect()
+        };
+        assert_eq!(lyrics(&reread), lyrics(&score));
+        let marks: Vec<_> = reread.parts[0]
+            .measures
+            .iter()
+            .map(|m| m.rehearsal_mark.clone())
+            .collect();
+        assert_eq!(marks, vec![None, Some("A".to_string()), None]);
+        assert_eq!(
+            reread.parts[0].measures[1].directions,
+            score.parts[0].measures[1].directions
+        );
+    }
+
+    #[test]
+    fn techniques_strums_slides_and_ottavas_round_trip() {
+        let mut score = scale_measures(2);
+        let glissando = SpannerKind::Glissando { wavy: false };
+        let first = note_mut(&mut score, 0, 0);
+        first.technical.push(Technical::Fingering(2));
+        first.spanners.push(Spanner::start(glissando.clone()));
+        let second = note_mut(&mut score, 0, 1);
+        second.technical.push(Technical::Harmonic);
+        second.spanners.push(Spanner::stop(glissando.clone()));
+        let third = note_mut(&mut score, 0, 2);
+        third.technical.push(Technical::DownBow);
+        third.spanners.push(Spanner::start(SpannerKind::Ottava(1)));
+        let fourth = note_mut(&mut score, 0, 3);
+        fourth.technical.push(Technical::UpBow);
+        fourth.arpeggio = Some(Arpeggio::Down);
+        // The ottava goes on over the barline; under a slur, the slide is
+        // a legato one.
+        let next = note_mut(&mut score, 1, 1);
+        next.spanners.push(Spanner::stop(SpannerKind::Ottava(1)));
+        next.spanners.push(Spanner::start(glissando.clone()));
+        next.slur = Slur::Start;
+        next.arpeggio = Some(Arpeggio::Up);
+        let last = note_mut(&mut score, 1, 2);
+        last.spanners.push(Spanner::stop(glissando));
+        last.slur = Slur::Stop;
+
+        let (bytes, losses) = reported_write(&score);
+        assert!(losses.is_empty(), "{losses}");
+        let reread = GuitarProFormat.read(&bytes).unwrap();
+        for (measure, index) in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2)] {
+            let (written, read) = (
+                note_at(&score, measure, index),
+                note_at(&reread, measure, index),
+            );
+            assert_eq!(read.technical, written.technical, "{measure}/{index}");
+            assert_eq!(read.spanners, written.spanners, "{measure}/{index}");
+            assert_eq!(read.arpeggio, written.arpeggio, "{measure}/{index}");
+            assert_eq!(read.slur, written.slur, "{measure}/{index}");
+        }
+    }
+
+    #[test]
+    fn reports_marks_guitar_pro_has_no_place_for() {
+        let mut score = scale_score();
+        score.credits.arranger = Some("Someone".to_string());
+        let note = note_mut(&mut score, 0, 0);
+        note.technical.push(Technical::Fingering(5));
+        note.technical.push(Technical::StringNumber(2));
+        note.spanners.push(Spanner {
+            kind: SpannerKind::Glissando { wavy: true },
+            edge: SpanEdge::Start,
+        });
+        note.lyrics.push(Lyric {
+            label: Some("1.".to_string()),
+            ..lyric(6, "la", Syllabic::Single, false)
+        });
+        score.parts[0].measures[0].directions.push(Direction {
+            position: 0.5,
+            text: "rit.".to_string(),
+            placement: Placement::Below,
+            staff: 0,
+        });
+
+        let (_, losses) = reported_write(&score);
+        assert_eq!(losses.get("arrangers"), 1, "{losses}");
+        assert_eq!(
+            losses.get("fingerings past the little finger"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(losses.get("string numbers"), 1, "{losses}");
+        assert_eq!(
+            losses.get("wavy glissandos, written straight"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(losses.get("lyric verses beyond the fifth"), 1, "{losses}");
+        assert_eq!(losses.get("lyric labels"), 1, "{losses}");
+        assert_eq!(
+            losses.get("text directions between beats, moved to one"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(
+            losses.get("text directions below the staff, written above"),
+            1,
+            "{losses}"
+        );
+    }
+
+    #[test]
+    fn reads_guitar_pro_7_files() {
+        let (bytes, _) = reported_write(&scale_measures(2));
+        let mut song = guitarpro::Song::default();
+        song.read_gp5(&bytes).unwrap();
+        song.tracks[0].short_name = "Gtr.".to_string();
+        song.tracks[0].measures[0].voices[0].beats[0].notes[0]
+            .effect
+            .ornament = Some("UpperMordent".to_string());
+        let gp7 = song.write_gp().unwrap();
+
+        let reread = GuitarProFormat.read(&gp7).unwrap();
+        let pitches = |score: &Score| -> Vec<Pitch> {
+            score.parts[0]
+                .measures
+                .iter()
+                .flat_map(|m| &m.voices[0].events)
+                .flat_map(|e| e.notes().iter().map(|n| n.pitch))
+                .collect()
+        };
+        assert_eq!(pitches(&reread), pitches(&scale_measures(2)));
+        assert_eq!(reread.parts[0].short_name.as_deref(), Some("Gtr."));
+        assert_eq!(
+            note_at(&reread, 0, 0).ornaments,
+            vec![Ornament::InvertedMordent]
         );
     }
 }

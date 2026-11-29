@@ -1,14 +1,36 @@
 use crate::error::Result;
+use crate::loss::LossReport;
 use crate::model::Score;
 
 /// Parses raw bytes of a specific file format into the common [`Score`] model.
 pub trait FormatReader {
-    fn read(&self, data: &[u8]) -> Result<Score>;
+    /// Reads `data`, noting in `losses` what the file holds that the
+    /// model has no place for or this reader doesn't read, and what it
+    /// approximates.
+    fn read_reporting(&self, data: &[u8], losses: &mut LossReport) -> Result<Score>;
+
+    /// Reads `data`, discarding what was lost.
+    fn read(&self, data: &[u8]) -> Result<Score> {
+        self.read_reporting(data, &mut LossReport::new())
+    }
 }
 
 /// Serializes a [`Score`] into the raw bytes of a specific file format.
 pub trait FormatWriter {
-    fn write(&self, score: &Score) -> Result<Vec<u8>>;
+    /// Writes `score`, noting in `losses` what the format can't express or
+    /// this writer doesn't write, and what it approximates.
+    fn write_reporting(&self, score: &Score, losses: &mut LossReport) -> Result<Vec<u8>>;
+
+    /// Whether this format can be written at all (read-only formats
+    /// answer `false`, and their `write_reporting` always fails).
+    fn can_write(&self) -> bool {
+        true
+    }
+
+    /// Writes `score`, discarding what was lost.
+    fn write(&self, score: &Score) -> Result<Vec<u8>> {
+        self.write_reporting(score, &mut LossReport::new())
+    }
 }
 
 /// A pluggable score format: identity metadata plus read/write support.

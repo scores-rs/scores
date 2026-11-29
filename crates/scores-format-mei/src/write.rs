@@ -1,194 +1,205 @@
+//! [`Score`] to the MEI document model.
+
 use crate::convert::{
-    OrnamentElement, articulation_to_code, barline_type_to_rend, clef_to_shape_line,
-    dynamic_to_text, key_sig_to_attr, mode_to_attr, navigation_at_measure_end,
-    navigation_to_repeat_mark, note_value_to_dur, ornament_to_element, step_to_pname, tie_to_attr,
-    wedge_to_form,
+    OrnamentElement, alter_to_accid_ges, articulation_to_code, barline_type_to_rend, clef_dis,
+    clef_to_shape_line, dynamic_to_text, mode_to_attr, navigation_at_measure_end,
+    navigation_to_repeat_mark, note_value_to_dur, ornament_to_element, step_to_pname,
+    technical_to_code, tie_to_attr, wedge_to_form,
 };
-use quick_xml::events::{BytesDecl, BytesText};
-use quick_xml::writer::Writer;
+use mei_scores::Mei;
+use mei_scores::att;
+use mei_scores::cmn::{self, Hairpin, MeasureElement, RepeatMark};
+use mei_scores::data::{self, BarRendition, Grace, KeySig, OrnamentForm, Place};
+use mei_scores::harmony::Harm;
+use mei_scores::header::{MeiHead, TitleStmt};
+use mei_scores::ornaments::{Mordent, Trill, Turn};
+use mei_scores::shared::{
+    self, Artic, Chord, ChordElement, ControlElement, Dir, Dynam, KeySigElement, Layer,
+    LayerElement, Mdiv, MeterSig, NoteElement, Ornam, ScoreDef, Section, SectionElement, Staff,
+    StaffDef, StaffElement, StaffGrp, StaffGrpElement,
+};
 use scores_core::{
-    ChordSymbol, Clef, Ending, Event, KeySignature, Measure, Navigation, Note, Part, Rest, Result,
-    Score, ScoresError, TimeSignature,
+    Barline, BarlineType, Beam, ChordSymbol, Clef, ClefChange, Ending, Event, KeySignature,
+    LossReport, Measure, Navigation, Note, Notehead, Part, Placement, Rest, Result, Score,
+    ScoresError, TimeSignature,
 };
-use std::io;
+use scores_core::{Feature, TechnicalKind, report_unwritten};
 
-pub fn write(score: &Score) -> Result<Vec<u8>> {
-    let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
-    write_document(&mut writer, score)
-        .map_err(|e| ScoresError::Write(format!("failed to serialize MEI: {e}")))?;
-    Ok(writer.into_inner())
-}
-
-fn write_document(writer: &mut Writer<Vec<u8>>, score: &Score) -> io::Result<()> {
-    writer.write_event(quick_xml::events::Event::Decl(BytesDecl::new(
-        "1.0",
-        Some("UTF-8"),
-        None,
-    )))?;
-    writer
-        .create_element("mei")
-        .with_attribute(("xmlns", "http://www.music-encoding.org/ns/mei"))
-        .with_attribute(("meiversion", "5.0"))
-        .write_inner_content(|writer| {
-            write_mei_head(writer, score)?;
-            write_music(writer, score)?;
-            Ok(())
-        })?;
-    Ok(())
-}
-
-fn write_mei_head(writer: &mut Writer<Vec<u8>>, score: &Score) -> io::Result<()> {
-    if score.title.is_none() && score.composer.is_none() {
-        return Ok(());
+pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+    let mut mei = Mei::new();
+    if score.title.is_some() || score.composer.is_some() {
+        let mut head = MeiHead::default();
+        head.file_desc.title_stmt = TitleStmt {
+            title: score.title.clone(),
+            composer: score.composer.clone(),
+        };
+        mei.head = Some(head);
     }
-    writer
-        .create_element("meiHead")
-        .write_inner_content(|writer| {
-            writer
-                .create_element("fileDesc")
-                .write_inner_content(|writer| {
-                    writer
-                        .create_element("titleStmt")
-                        .write_inner_content(|writer| {
-                            if let Some(title) = &score.title {
-                                writer
-                                    .create_element("title")
-                                    .write_text_content(BytesText::new(title))?;
-                            }
-                            if let Some(composer) = &score.composer {
-                                writer
-                                    .create_element("composer")
-                                    .write_text_content(BytesText::new(composer))?;
-                            }
-                            Ok(())
-                        })?;
-                    Ok(())
-                })?;
-            Ok(())
-        })?;
-    Ok(())
+    // Each piece is an `<mdiv>` of its own; `<mdiv>` has no title.
+    for (index, piece) in std::iter::once(score).chain(&score.pieces).enumerate() {
+        if index > 0 {
+            if piece.title.is_some() {
+                losses.note("titles of further pieces");
+            }
+            if piece.composer.is_some() && piece.composer != score.composer {
+                losses.note("composers of further pieces");
+            }
+            if !piece.pieces.is_empty() {
+                losses.note_n("further pieces", piece.pieces.len());
+            }
+        }
+        report_unwritten(piece, can_write, losses);
+        mei.music.body.mdivs.push(mdiv(piece, losses));
+    }
+    mei.to_bytes()
+        .map_err(|e| ScoresError::Write(e.to_string()))
 }
 
-fn write_music(writer: &mut Writer<Vec<u8>>, score: &Score) -> io::Result<()> {
-    writer
-        .create_element("music")
-        .write_inner_content(|writer| {
-            writer
-                .create_element("body")
-                .write_inner_content(|writer| {
-                    writer
-                        .create_element("mdiv")
-                        .write_inner_content(|writer| {
-                            writer
-                                .create_element("score")
-                                .write_inner_content(|writer| {
-                                    write_score_def(writer, score)?;
-                                    write_section(writer, score)?;
-                                    Ok(())
-                                })?;
-                            Ok(())
-                        })?;
-                    Ok(())
-                })?;
-            Ok(())
-        })?;
-    Ok(())
+/// What `mei_scores` can carry. Slurs aren't written at all (reported
+/// with the rest), so their style doesn't matter.
+fn can_write(feature: Feature) -> bool {
+    match feature {
+        Feature::Clef(clef) => clef != Clef::Blank,
+        Feature::ChurchMode(_) | Feature::NoteValue(_) | Feature::Barline(_) => true,
+        Feature::SlurStyle | Feature::ClefChange | Feature::GraceSlash => true,
+        Feature::Direction | Feature::TremoloPair | Feature::Piece => true,
+        Feature::Technical(kind) => matches!(
+            kind,
+            TechnicalKind::Bowing | TechnicalKind::Harmonic | TechnicalKind::OpenOrStopped
+        ),
+        Feature::TimeSymbol(_) | Feature::CompositeMeter { .. } | Feature::Cue => false,
+        Feature::Lyric | Feature::Credit(_) | Feature::ShortName | Feature::RehearsalMark => false,
+        Feature::Arpeggio | Feature::Spanner(_) => false,
+        Feature::Tuning | Feature::TabPosition => false,
+    }
 }
 
-fn write_score_def(writer: &mut Writer<Vec<u8>>, score: &Score) -> io::Result<()> {
-    writer
-        .create_element("scoreDef")
-        .write_inner_content(|writer| {
-            writer
-                .create_element("staffGrp")
-                .write_inner_content(|writer| {
-                    for (index, part) in score.parts.iter().enumerate() {
-                        write_staff_def(writer, index, part)?;
-                    }
-                    Ok(())
-                })?;
-            Ok(())
-        })?;
-    Ok(())
+fn mdiv(score: &Score, losses: &mut LossReport) -> Mdiv {
+    let mut next_n = 1;
+    let staff_defs = score
+        .parts
+        .iter()
+        .map(|part| {
+            let first_n = next_n;
+            next_n += u32::from(part.staff_count());
+            staff_grp_element(first_n, part, losses)
+        })
+        .collect();
+    Mdiv {
+        score: Some(shared::Score {
+            score_def: Some(ScoreDef {
+                staff_grp: StaffGrp {
+                    content: staff_defs,
+                },
+            }),
+            sections: vec![section(score, losses)],
+        }),
+        mdivs: Vec::new(),
+    }
 }
 
-fn write_staff_def(writer: &mut Writer<Vec<u8>>, index: usize, part: &Part) -> io::Result<()> {
+/// A single-staff part's `<staffDef>`, or a multi-staff part's nested
+/// `<staffGrp>` of them, each labeled with the part's name (which is how
+/// the reader tells it from a group of parts).
+fn staff_grp_element(first_n: u32, part: &Part, losses: &mut LossReport) -> StaffGrpElement {
+    if part.instrument.midi_program.is_some() {
+        losses.note("MIDI programs");
+    }
+    if !part.is_multi_staff() {
+        return StaffGrpElement::StaffDef(staff_def(first_n, 0, part));
+    }
+    StaffGrpElement::StaffGrp(StaffGrp {
+        content: (0..part.staff_count())
+            .map(|staff| {
+                StaffGrpElement::StaffDef(staff_def(first_n + u32::from(staff), staff, part))
+            })
+            .collect(),
+    })
+}
+
+fn staff_def(n: u32, staff: u8, part: &Part) -> StaffDef {
     let attrs = part
         .measures
         .first()
         .map(|m| m.attributes.clone())
         .unwrap_or_default();
 
-    let mut pairs: Vec<(&str, String)> =
-        vec![("n", (index + 1).to_string()), ("lines", "5".to_string())];
-    if let Some(name) = &part.name {
-        pairs.push(("label", name.clone()));
-    }
-    if let Some(clef) = attrs.clef {
+    let mut def = StaffDef {
+        n: Some(n),
+        lines: Some(5),
+        label: part.name.clone(),
+        ..StaffDef::default()
+    };
+    if let Some(clef) = attrs.clef_of(staff) {
         let (shape, line) = clef_to_shape_line(clef);
-        pairs.push(("clef.shape", shape.to_string()));
-        pairs.push(("clef.line", line.to_string()));
+        def.clef_shape = Some(shape);
+        def.clef_line = Some(line);
+        if let Some((dis, place)) = clef_dis(clef) {
+            def.clef_dis = Some(dis);
+            def.clef_dis_place = Some(place);
+        }
     }
     if let Some(key) = attrs.key_signature {
-        pairs.push(("key.sig", key_sig_to_attr(key.fifths)));
-        pairs.push(("key.mode", mode_to_attr(key.mode).to_string()));
+        def.key_sig = Some(KeySig { fifths: key.fifths });
+        def.key_mode = Some(mode_to_attr(key.mode));
     }
     if let Some(ts) = attrs.time_signature {
-        pairs.push(("meter.count", ts.beats.to_string()));
-        pairs.push(("meter.unit", ts.beat_type.to_string()));
+        def.meter_count = Some(ts.beats);
+        def.meter_unit = Some(ts.beat_type);
     }
-
-    writer
-        .create_element("staffDef")
-        .with_attributes(pairs.iter().map(|(k, v)| (*k, v.as_str())))
-        .write_empty()?;
-    Ok(())
+    let transposition = part.instrument.transposition;
+    if !transposition.is_none() {
+        def.trans_diat = Some(transposition.diatonic);
+        def.trans_semi = Some(transposition.chromatic);
+    }
+    def
 }
 
-fn write_section(writer: &mut Writer<Vec<u8>>, score: &Score) -> io::Result<()> {
+fn section(score: &Score, losses: &mut LossReport) -> Section {
     let measure_count = score
         .parts
         .iter()
         .map(|p| p.measures.len())
         .max()
         .unwrap_or(0);
-    writer
-        .create_element("section")
-        .write_inner_content(|writer| {
-            // Tracked only to place end-of-measure navigation marks' @tstamp.
-            let mut beats = TimeSignature::default().beats;
-            let mut measure_index = 0;
-            while measure_index < measure_count {
-                let Some(ending) =
-                    shared_measure(score, measure_index).and_then(|m| m.barline.ending.clone())
-                else {
-                    write_measure(writer, score, measure_index, &mut beats)?;
-                    measure_index += 1;
-                    continue;
-                };
-                let last = ending_span_end(score, measure_index, measure_count, &ending);
-                let numbers = ending
-                    .numbers
-                    .iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let lendsym = if ending.closed { "angledown" } else { "none" };
-                let el = writer
-                    .create_element("ending")
-                    .with_attribute(("n", numbers.as_str()))
-                    .with_attribute(("lendsym", lendsym));
-                el.write_inner_content(|writer| {
-                    for index in measure_index..=last {
-                        write_measure(writer, score, index, &mut beats)?;
-                    }
-                    Ok(())
-                })?;
-                measure_index = last + 1;
-            }
-            Ok(())
-        })?;
-    Ok(())
+    let mut content = Vec::new();
+    let mut track = Track {
+        beats: TimeSignature::default().beats,
+        times: vec![TimeSignature::default(); score.parts.len()],
+    };
+    let mut measure_index = 0;
+    while measure_index < measure_count {
+        let Some(ending) =
+            shared_measure(score, measure_index).and_then(|m| m.barline.ending.clone())
+        else {
+            content.push(SectionElement::Measure(measure(
+                score,
+                measure_index,
+                &mut track,
+                losses,
+            )));
+            measure_index += 1;
+            continue;
+        };
+        let last = ending_span_end(score, measure_index, measure_count, &ending);
+        let numbers = ending
+            .numbers
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let lendsym = if ending.closed { "angledown" } else { "none" };
+        content.push(SectionElement::Ending(shared::Ending {
+            n: Some(numbers),
+            lendsym: Some(lendsym.to_string()),
+            r#type: None,
+            content: (measure_index..=last)
+                .map(|index| SectionElement::Measure(measure(score, index, &mut track, losses)))
+                .collect(),
+        }));
+        measure_index = last + 1;
+    }
+    Section { content }
 }
 
 /// A real MEI `<ending>` wraps every measure under its bracket: the last
@@ -211,12 +222,20 @@ fn shared_measure(score: &Score, measure_index: usize) -> Option<&Measure> {
         .find_map(|p| p.measures.get(measure_index))
 }
 
-fn write_measure(
-    writer: &mut Writer<Vec<u8>>,
+/// The meters in effect, for `@tstamp`s.
+struct Track {
+    /// The first part's beats, for end-of-measure navigation marks.
+    beats: u8,
+    /// Each part's meter, for its directions.
+    times: Vec<TimeSignature>,
+}
+
+fn measure(
     score: &Score,
     measure_index: usize,
-    beats: &mut u8,
-) -> io::Result<()> {
+    track: &mut Track,
+    losses: &mut LossReport,
+) -> cmn::Measure {
     let shared = shared_measure(score, measure_index);
     let number = shared
         .map(|m| m.number)
@@ -224,194 +243,345 @@ fn write_measure(
     let barline = shared.map(|m| m.barline.clone()).unwrap_or_default();
     let navigation = shared.map(|m| m.navigation.as_slice()).unwrap_or_default();
     if let Some(ts) = shared.and_then(|m| m.attributes.time_signature) {
-        *beats = ts.beats;
+        track.beats = ts.beats;
     }
 
-    let mut el = writer
-        .create_element("measure")
-        .with_attribute(("n", number.to_string().as_str()));
-    if barline.repeat_start {
-        el = el.with_attribute(("left", "rptstart"));
-    }
-    let right_value;
+    let mut out = cmn::Measure {
+        n: Some(number),
+        left: barline.repeat_start.then_some(BarRendition::RptStart),
+        ..cmn::Measure::default()
+    };
     if let Some(times) = barline.repeat_end {
-        right_value = times.to_string();
-        el = el.with_attribute(("right", "rptend"));
-        if times != 2 {
-            el = el.with_attribute(("repeat.count", right_value.as_str()));
+        out.right = Some(BarRendition::RptEnd);
+        out.repeat_count = (times != 2).then_some(times);
+        // `rptend` implies its own light-heavy look.
+        if !matches!(barline.kind, BarlineType::Regular | BarlineType::LightHeavy) {
+            losses.note("barline styles at repeat ends");
         }
-    } else if let Some(rend) = barline_type_to_rend(barline.kind) {
-        el = el.with_attribute(("right", rend));
+    } else {
+        out.right = barline_type_to_rend(barline.kind);
     }
 
-    el.write_inner_content(|writer| {
-        for (part_index, part) in score.parts.iter().enumerate() {
-            if let Some(measure) = part.measures.get(measure_index) {
-                write_staff(writer, part_index, measure, measure_index == 0)?;
+    // Once per measure, however many parts repeat it.
+    if score.parts.iter().any(|p| {
+        p.measures
+            .get(measure_index)
+            .is_some_and(|m| m.attributes.tempo.is_some())
+    }) {
+        // The opening tempo is a tempo mark, later ones changes.
+        losses.note(if measure_index == 0 {
+            "tempo marks"
+        } else {
+            "tempo changes"
+        });
+    }
+    let mut first_n = 1;
+    let mut directions = Vec::new();
+    for (part_index, part) in score.parts.iter().enumerate() {
+        let part_n = first_n;
+        first_n += u32::from(part.staff_count());
+        if let Some(measure) = part.measures.get(measure_index) {
+            // Only the first part's barline and navigation marks are written,
+            // for all parts.
+            if measure.barline != Barline::default() && measure.barline != barline {
+                losses.note("barlines differing between parts");
+            }
+            losses.note_n(
+                "navigation marks differing between parts",
+                measure
+                    .navigation
+                    .iter()
+                    .filter(|mark| !navigation.contains(mark))
+                    .count(),
+            );
+            if let Some(ts) = measure.attributes.time_signature {
+                track.times[part_index] = ts;
+            }
+            let staves = part_staves(part_n, part, measure, measure_index == 0, losses);
+            out.content
+                .extend(staves.into_iter().map(MeasureElement::Staff));
+            let last = part.staff_count() - 1;
+            let unit = f64::from(track.times[part_index].beat_type.max(1));
+            for direction in &measure.directions {
+                if direction.placement == Placement::Below {
+                    losses.note("direction placements");
+                }
+                directions.push(ControlElement::Dir(Dir {
+                    control: att::ControlEvent {
+                        startid: None,
+                        tstamp: Some(1.0 + direction.position * unit / 4.0),
+                        staff: vec![part_n + u32::from(direction.staff.min(last))],
+                    },
+                    text: direction.text.clone(),
+                }));
             }
         }
-        for &mark in navigation {
-            write_navigation(writer, mark, *beats)?;
-        }
-        Ok(())
-    })?;
-    Ok(())
+    }
+    out.content
+        .extend(directions.into_iter().map(MeasureElement::Control));
+    for &mark in navigation {
+        out.content
+            .push(MeasureElement::Control(repeat_mark(mark, track.beats)));
+    }
+    out
 }
 
 /// A `<repeatMark>` control event on the first staff: segno/coda signs at
 /// the first beat, jumps and "Fine" at the closing barline (MEI's
 /// `tstamp = meter.count + 1`).
-fn write_navigation(
-    writer: &mut Writer<Vec<u8>>,
-    navigation: Navigation,
-    beats: u8,
-) -> io::Result<()> {
+fn repeat_mark(navigation: Navigation, beats: u8) -> ControlElement {
     let (func, text) = navigation_to_repeat_mark(navigation);
     let tstamp = if navigation_at_measure_end(navigation) {
         beats as u32 + 1
     } else {
         1
     };
-    let el = writer
-        .create_element("repeatMark")
-        .with_attribute(("func", func))
-        .with_attribute(("staff", "1"))
-        .with_attribute(("tstamp", tstamp.to_string().as_str()));
-    if text.is_empty() {
-        el.write_empty()?;
-    } else {
-        el.write_text_content(BytesText::new(text))?;
-    }
-    Ok(())
+    ControlElement::RepeatMark(RepeatMark {
+        control: att::ControlEvent {
+            staff: vec![1],
+            tstamp: Some(tstamp as f64),
+            startid: None,
+        },
+        func: Some(func),
+        text: text.to_string(),
+    })
 }
 
-fn write_staff(
-    writer: &mut Writer<Vec<u8>>,
-    part_index: usize,
+/// A part's `<staff>`s in a measure, one per staff of the part: the
+/// voices on each as its layers. Clef, key and meter changes at the
+/// measure's start go at the start of each staff's first layer (or
+/// straight in the `<staff>` if it has none), clef changes partway
+/// through before the event they precede.
+fn part_staves(
+    first_n: u32,
+    part: &Part,
     measure: &Measure,
     is_first_measure: bool,
-) -> io::Result<()> {
-    writer
-        .create_element("staff")
-        .with_attribute(("n", (part_index + 1).to_string().as_str()))
-        .write_inner_content(|writer| {
-            for voice in &measure.voices {
-                writer
-                    .create_element("layer")
-                    .with_attribute(("n", voice.number.to_string().as_str()))
-                    .write_inner_content(|writer| {
-                        // The initial clef/key/meter for measure 1 already live on <staffDef>;
-                        // later changes are written inline at the start of the first layer.
-                        if !is_first_measure && voice.number == 1 {
-                            if let Some(clef) = measure.attributes.clef {
-                                write_clef_change(writer, clef)?;
-                            }
-                            if let Some(key) = measure.attributes.key_signature {
-                                write_key_change(writer, key)?;
-                            }
-                            if let Some(ts) = measure.attributes.time_signature {
-                                write_meter_change(writer, ts)?;
-                            }
-                        }
-                        write_events(writer, &voice.events)?;
-                        Ok(())
-                    })?;
+    losses: &mut LossReport,
+) -> Vec<Staff> {
+    let last = part.staff_count() - 1;
+    (0..=last)
+        .map(|staff| {
+            // The initial clef/key/meter for measure 1 already live on
+            // <staffDef>.
+            let mut starts = Vec::new();
+            if !is_first_measure {
+                if let Some(clef) = measure.attributes.clef_of(staff) {
+                    starts.push(LayerElement::Clef(clef_change(clef)));
+                }
+                if let Some(key) = measure.attributes.key_signature {
+                    starts.push(LayerElement::KeySig(key_change(key)));
+                }
+                if let Some(ts) = measure.attributes.time_signature {
+                    starts.push(LayerElement::MeterSig(MeterSig {
+                        count: Some(ts.beats),
+                        unit: Some(ts.beat_type),
+                    }));
+                }
             }
-            Ok(())
-        })?;
-    Ok(())
+            let mut clefs: Vec<ClefChange> = measure
+                .clef_changes
+                .iter()
+                .filter(|c| c.staff.min(last) == staff)
+                .copied()
+                .collect();
+            clefs.sort_by(|a, b| a.position.total_cmp(&b.position));
+
+            let mut content = Vec::new();
+            for voice in measure.voices.iter().filter(|v| v.staff.min(last) == staff) {
+                let mut layer = std::mem::take(&mut starts);
+                let mut writer = LayerWriter {
+                    clefs: std::mem::take(&mut clefs),
+                    cursor: 0.0,
+                    staff: voice.staff,
+                    losses,
+                };
+                writer.items(&voice.events, &mut layer, true, true);
+                // Clef changes past the voice's last event.
+                for change in writer.clefs.drain(..) {
+                    layer.push(LayerElement::Clef(clef_change(change.clef)));
+                }
+                content.push(StaffElement::Layer(Layer {
+                    n: Some(voice.number),
+                    content: layer,
+                }));
+            }
+            // A staff without voices still takes its signature changes.
+            content.extend(starts.into_iter().filter_map(|element| match element {
+                LayerElement::Clef(clef) => Some(StaffElement::Clef(clef)),
+                LayerElement::KeySig(key) => Some(StaffElement::KeySig(key)),
+                LayerElement::MeterSig(meter) => Some(StaffElement::MeterSig(meter)),
+                _ => None,
+            }));
+            losses.note_n("mid-measure clef changes", clefs.len());
+            Staff {
+                n: Some(first_n + u32::from(staff)),
+                content,
+            }
+        })
+        .collect()
 }
 
-fn write_clef_change(writer: &mut Writer<Vec<u8>>, clef: Clef) -> io::Result<()> {
+fn clef_change(clef: Clef) -> shared::Clef {
     let (shape, line) = clef_to_shape_line(clef);
-    writer
-        .create_element("clef")
-        .with_attribute(("shape", shape))
-        .with_attribute(("line", line.to_string().as_str()))
-        .write_empty()?;
-    Ok(())
+    let dis = clef_dis(clef);
+    shared::Clef {
+        shape: Some(shape),
+        line: Some(line),
+        dis: dis.as_ref().map(|(dis, _)| *dis),
+        dis_place: dis.map(|(_, place)| place),
+    }
 }
 
-fn write_key_change(writer: &mut Writer<Vec<u8>>, key: KeySignature) -> io::Result<()> {
-    writer
-        .create_element("keySig")
-        .with_attribute(("sig", key_sig_to_attr(key.fifths).as_str()))
-        .with_attribute(("mode", mode_to_attr(key.mode)))
-        .write_empty()?;
-    Ok(())
+fn key_change(key: KeySignature) -> KeySigElement {
+    KeySigElement {
+        sig: Some(KeySig { fifths: key.fifths }),
+        mode: Some(mode_to_attr(key.mode)),
+    }
 }
 
-fn write_meter_change(writer: &mut Writer<Vec<u8>>, ts: TimeSignature) -> io::Result<()> {
-    writer
-        .create_element("meterSig")
-        .with_attribute(("count", ts.beats.to_string().as_str()))
-        .with_attribute(("unit", ts.beat_type.to_string().as_str()))
-        .write_empty()?;
-    Ok(())
+/// The beam state of an event: its first note's.
+fn beam_of(event: &Event) -> Option<Beam> {
+    event.notes().first().and_then(|n| n.beam)
 }
 
-fn write_events(writer: &mut Writer<Vec<u8>>, events: &[Event]) -> io::Result<()> {
-    let mut i = 0;
-    while i < events.len() {
-        match events[i].duration().tuplet {
-            Some(tuplet) => {
+/// The last index of the beam group starting at `start`, if one starts
+/// there and ends within `events` (rests may sit inside it).
+fn beam_end(events: &[Event], start: usize) -> Option<usize> {
+    if beam_of(&events[start]) != Some(Beam::Begin) {
+        return None;
+    }
+    for (index, event) in events.iter().enumerate().skip(start + 1) {
+        match (event, beam_of(event)) {
+            (_, Some(Beam::End)) => return Some(index),
+            (Event::Rest(_), _) | (_, Some(Beam::Continue)) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether `events[start..=end]` cuts a run of one tuplet in two.
+fn splits_tuplet(events: &[Event], start: usize, end: usize) -> bool {
+    let tuplet = |index: usize| events.get(index).and_then(|e| e.duration().tuplet);
+    (start > 0 && tuplet(start).is_some() && tuplet(start) == tuplet(start - 1))
+        || (tuplet(end).is_some() && tuplet(end) == tuplet(end + 1))
+}
+
+/// Writes one voice's events into a layer, keeping its time to place clef
+/// changes.
+struct LayerWriter<'a> {
+    /// Clef changes not yet written, in time order.
+    clefs: Vec<ClefChange>,
+    /// Quarter notes from the measure's start.
+    cursor: f64,
+    /// The voice's staff, against which cross-staff notes are counted.
+    staff: u8,
+    losses: &'a mut LossReport,
+}
+
+impl LayerWriter<'_> {
+    /// `events` as layer elements: beam groups as `<beam>`s (if `beams`),
+    /// runs of one tuplet as `<tuplet>`s (if `tuplets`), nested either way
+    /// round as long as neither cuts the other.
+    fn items(&mut self, events: &[Event], out: &mut Vec<LayerElement>, beams: bool, tuplets: bool) {
+        let mut i = 0;
+        while i < events.len() {
+            if beams
+                && let Some(end) = beam_end(events, i)
+                && !(tuplets && splits_tuplet(events, i, end))
+            {
+                let mut content = Vec::new();
+                self.items(&events[i..=end], &mut content, false, tuplets);
+                out.push(LayerElement::Beam(cmn::Beam { content }));
+                i = end + 1;
+                continue;
+            }
+            if tuplets && let Some(tuplet) = events[i].duration().tuplet {
                 let run_len = events[i..]
                     .iter()
                     .take_while(|e| e.duration().tuplet == Some(tuplet))
                     .count()
                     .max(1);
-                writer
-                    .create_element("tuplet")
-                    .with_attribute(("num", tuplet.actual.to_string().as_str()))
-                    .with_attribute(("numbase", tuplet.normal.to_string().as_str()))
-                    .write_inner_content(|writer| {
-                        for event in &events[i..i + run_len] {
-                            write_event(writer, event)?;
-                        }
-                        Ok(())
-                    })?;
+                let mut content = Vec::new();
+                self.items(&events[i..i + run_len], &mut content, beams, false);
+                out.push(LayerElement::Tuplet(cmn::Tuplet {
+                    num: Some(tuplet.actual),
+                    numbase: Some(tuplet.normal),
+                    content,
+                }));
                 i += run_len;
+                continue;
             }
-            None => {
-                write_event(writer, &events[i])?;
-                i += 1;
+            if beams && beam_of(&events[i]) == Some(Beam::Begin) {
+                // Its group crosses a tuplet's edge or never ends.
+                self.losses.note("beams");
             }
+            self.event(&events[i], out);
+            i += 1;
         }
     }
-    Ok(())
-}
 
-fn write_event(writer: &mut Writer<Vec<u8>>, event: &Event) -> io::Result<()> {
-    match event {
-        Event::Note(note) => {
-            write_marking_siblings(writer, note)?;
-            write_note(writer, note, true)
+    fn event(&mut self, event: &Event, out: &mut Vec<LayerElement>) {
+        while self
+            .clefs
+            .first()
+            .is_some_and(|c| c.position <= self.cursor + 1e-9)
+        {
+            let change = self.clefs.remove(0);
+            out.push(LayerElement::Clef(clef_change(change.clef)));
         }
-        Event::Rest(rest) => {
-            if let Some(symbol) = &rest.chord_symbol {
-                write_harm(writer, symbol)?;
-            }
-            write_rest(writer, rest)
+        if !event.is_grace() {
+            self.cursor += event.duration().quarter_length();
         }
-        Event::Chord(notes) => {
-            if let Some(first) = notes.first() {
-                write_marking_siblings(writer, first)?;
+        let losses = &mut *self.losses;
+        let cross = event
+            .notes()
+            .iter()
+            .filter(|n| n.staff.is_some_and(|s| s != self.staff))
+            .count();
+        losses.note_n("cross-staff notes", cross);
+        match event {
+            Event::Note(note) => {
+                marking_siblings(note, out);
+                out.push(LayerElement::Note(self::note(note, true, losses)));
             }
-            let (dur, dots) = notes
-                .first()
-                .map(|n| (note_value_to_dur(n.duration.base), n.duration.dots))
-                .unwrap_or((4, 0));
-            writer
-                .create_element("chord")
-                .with_attribute(("dur", dur.to_string().as_str()))
-                .with_attribute(("dots", dots.to_string().as_str()))
-                .write_inner_content(|writer| {
-                    for note in notes {
-                        write_note(writer, note, false)?;
+            Event::Rest(rest) => {
+                if let Some(symbol) = &rest.chord_symbol {
+                    out.push(harm(symbol));
+                }
+                out.push(LayerElement::Rest(self::rest(rest)));
+            }
+            Event::Chord(notes) => {
+                if let Some(first) = notes.first() {
+                    marking_siblings(first, out);
+                }
+                // Only the chord's first note carries its markings.
+                for other in notes.iter().skip(1) {
+                    if other.chord_symbol.is_some() {
+                        losses.note("chord symbols");
                     }
-                    Ok(())
-                })?;
-            Ok(())
+                    if other.dynamic.is_some() {
+                        losses.note("dynamics");
+                    }
+                    if other.wedge.is_some() {
+                        losses.note("hairpins");
+                    }
+                }
+                let (dur, dots) = notes
+                    .first()
+                    .map(|n| (note_value_to_dur(n.duration.base), n.duration.dots))
+                    .unwrap_or((data::Duration::Fraction(4), 0));
+                out.push(LayerElement::Chord(Chord {
+                    dur: Some(dur),
+                    dots: Some(dots),
+                    content: notes
+                        .iter()
+                        .map(|n| ChordElement::Note(note(n, false, losses)))
+                        .collect(),
+                    ..Chord::default()
+                }));
+            }
         }
     }
 }
@@ -419,125 +589,121 @@ fn write_event(writer: &mut Writer<Vec<u8>>, event: &Event) -> io::Result<()> {
 /// A chord symbol/dynamic/wedge marking is written as its own element
 /// immediately before the note/chord it applies to (matching real MEI's
 /// control-event style), rather than as an attribute on the note itself.
-fn write_marking_siblings(writer: &mut Writer<Vec<u8>>, note: &Note) -> io::Result<()> {
+fn marking_siblings(note: &Note, out: &mut Vec<LayerElement>) {
     if let Some(symbol) = &note.chord_symbol {
-        write_harm(writer, symbol)?;
+        out.push(harm(symbol));
     }
     if let Some(dynamic) = &note.dynamic {
-        writer
-            .create_element("dynam")
-            .write_text_content(BytesText::new(&dynamic_to_text(dynamic)))?;
+        out.push(LayerElement::Control(ControlElement::Dynam(Dynam {
+            control: att::ControlEvent::default(),
+            text: dynamic_to_text(dynamic),
+        })));
     }
     if let Some(wedge) = note.wedge {
-        writer
-            .create_element("hairpin")
-            .with_attribute(("form", wedge_to_form(wedge)))
-            .write_empty()?;
+        out.push(LayerElement::Control(ControlElement::Hairpin(Hairpin {
+            form: Some(wedge_to_form(wedge)),
+            ..Hairpin::default()
+        })));
     }
-    Ok(())
 }
 
 /// `<harm>` carries the chord symbol as text, in the shared
 /// [`ChordSymbol`] text form.
-fn write_harm(writer: &mut Writer<Vec<u8>>, symbol: &ChordSymbol) -> io::Result<()> {
-    writer
-        .create_element("harm")
-        .write_text_content(BytesText::new(&symbol.to_string()))?;
-    Ok(())
+fn harm(symbol: &ChordSymbol) -> LayerElement {
+    LayerElement::Control(ControlElement::Harm(Harm {
+        control: att::ControlEvent::default(),
+        text: symbol.to_string(),
+    }))
 }
 
-fn write_note(writer: &mut Writer<Vec<u8>>, note: &Note, with_duration: bool) -> io::Result<()> {
-    let mut el = writer
-        .create_element("note")
-        .with_attribute(("pname", step_to_pname(note.pitch.step)))
-        .with_attribute(("oct", note.pitch.octave.to_string().as_str()));
-    let (dur_str, dots_str);
-    if with_duration {
-        dur_str = note_value_to_dur(note.duration.base).to_string();
-        dots_str = note.duration.dots.to_string();
-        el = el
-            .with_attribute(("dur", dur_str.as_str()))
-            .with_attribute(("dots", dots_str.as_str()));
+fn note(note: &Note, with_duration: bool, losses: &mut LossReport) -> shared::Note {
+    // `mei_scores` has no slurs or noteheads.
+    if note.slur.starts() {
+        losses.note("slurs");
     }
-    if let Some(accid) = crate::convert::alter_to_accid_ges(note.pitch.alter) {
-        el = el.with_attribute(("accid.ges", accid));
+    if note.notehead != Notehead::Normal {
+        losses.note("noteheads");
     }
-    if let Some(tie) = tie_to_attr(note.tie) {
-        el = el.with_attribute(("tie", tie));
+    if note.pitch.alter != 0 && alter_to_accid_ges(note.pitch.alter).is_none() {
+        losses.note("accidentals beyond double sharps and flats");
     }
-    if note.grace {
-        el = el.with_attribute(("grace", "unacc"));
+    let mut content: Vec<NoteElement> = note
+        .articulations
+        .iter()
+        .map(|articulation| {
+            NoteElement::Artic(Artic {
+                artic: vec![articulation_to_code(articulation)],
+            })
+        })
+        .collect();
+    // Bowings, harmonics and open/stopped marks; the rest are reported.
+    content.extend(
+        note.technical
+            .iter()
+            .filter_map(technical_to_code)
+            .map(|code| {
+                NoteElement::Artic(Artic {
+                    artic: vec![code.to_string()],
+                })
+            }),
+    );
+    content.extend(
+        note.ornaments
+            .iter()
+            .map(|o| NoteElement::Control(ornament(o))),
+    );
+    shared::Note {
+        pname: Some(step_to_pname(note.pitch.step)),
+        oct: Some(note.pitch.octave),
+        dur: with_duration.then(|| note_value_to_dur(note.duration.base)),
+        dots: with_duration.then_some(note.duration.dots),
+        accid_ges: alter_to_accid_ges(note.pitch.alter),
+        tie: tie_to_attr(note.tie),
+        // An acciaccatura is the slashed grace note.
+        grace: note.grace.then_some(if note.grace_slash {
+            Grace::Acc
+        } else {
+            Grace::Unacc
+        }),
+        // Real MEI's att.fermataPresent shorthand for a `<fermata>` control event.
+        fermata: note.fermata.then_some(Place::Above),
+        content,
+        ..shared::Note::default()
     }
-    // Real MEI's att.fermataPresent shorthand for a `<fermata>` control event.
-    if note.fermata {
-        el = el.with_attribute(("fermata", "above"));
-    }
-
-    let has_markings = !note.articulations.is_empty() || !note.ornaments.is_empty();
-    if has_markings {
-        el.write_inner_content(|writer| {
-            for articulation in &note.articulations {
-                writer
-                    .create_element("artic")
-                    .with_attribute(("artic", articulation_to_code(articulation).as_str()))
-                    .write_empty()?;
-            }
-            for ornament in &note.ornaments {
-                write_ornament(writer, ornament)?;
-            }
-            Ok(())
-        })?;
-    } else {
-        el.write_empty()?;
-    }
-    Ok(())
 }
 
-fn write_ornament(
-    writer: &mut Writer<Vec<u8>>,
-    ornament: &scores_core::Ornament,
-) -> io::Result<()> {
+fn ornament(ornament: &scores_core::Ornament) -> ControlElement {
+    let control = att::ControlEvent::default();
+    let form = |upper| {
+        Some(if upper {
+            OrnamentForm::Upper
+        } else {
+            OrnamentForm::Lower
+        })
+    };
     match ornament_to_element(ornament) {
-        OrnamentElement::Trill => {
-            writer.create_element("trill").write_empty()?;
-        }
-        OrnamentElement::Mordent { upper } => {
-            writer
-                .create_element("mordent")
-                .with_attribute(("form", if upper { "upper" } else { "lower" }))
-                .write_empty()?;
-        }
-        OrnamentElement::Turn { upper } => {
-            writer
-                .create_element("turn")
-                .with_attribute(("form", if upper { "upper" } else { "lower" }))
-                .write_empty()?;
-        }
-        OrnamentElement::Generic { kind, count } => {
-            let count_str = count.map(|c| c.to_string());
-            let mut el = writer
-                .create_element("ornam")
-                .with_attribute(("type", kind.as_str()));
-            if let Some(count_str) = &count_str {
-                el = el.with_attribute(("count", count_str.as_str()));
-            }
-            el.write_empty()?;
-        }
+        OrnamentElement::Trill => ControlElement::Trill(Trill { control }),
+        OrnamentElement::Mordent { upper } => ControlElement::Mordent(Mordent {
+            control,
+            form: form(upper),
+        }),
+        OrnamentElement::Turn { upper } => ControlElement::Turn(Turn {
+            control,
+            form: form(upper),
+        }),
+        OrnamentElement::Generic { kind, count } => ControlElement::Ornam(Ornam {
+            control,
+            r#type: Some(kind),
+            count,
+        }),
     }
-    Ok(())
 }
 
-fn write_rest(writer: &mut Writer<Vec<u8>>, rest: &Rest) -> io::Result<()> {
-    let mut el = writer
-        .create_element("rest")
-        .with_attribute((
-            "dur",
-            note_value_to_dur(rest.duration.base).to_string().as_str(),
-        ))
-        .with_attribute(("dots", rest.duration.dots.to_string().as_str()));
-    if rest.fermata {
-        el = el.with_attribute(("fermata", "above"));
+fn rest(rest: &Rest) -> shared::Rest {
+    shared::Rest {
+        dur: Some(note_value_to_dur(rest.duration.base)),
+        dots: Some(rest.duration.dots),
+        fermata: rest.fermata.then_some(Place::Above),
+        ..shared::Rest::default()
     }
-    el.write_empty()?;
-    Ok(())
 }

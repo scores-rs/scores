@@ -5,6 +5,10 @@
 //!
 //! Mapped in both directions:
 //! - Multiple simultaneous voices, via `<backup>` between them.
+//! - Primary beams (`<beam number="1">`) and stem directions.
+//! - Parts on several staves (`<staves>`, `<staff>`, numbered clefs):
+//!   each voice on the staff of its first note, notes on another staff
+//!   as cross-staff notes.
 //! - Grace notes via `<grace>` (no `<duration>` element, matching the spec -
 //!   they borrow no real time); their `<type>`/`<dot>` give the notated value.
 //! - Dynamics and wedges (hairpins) via `<direction><direction-type>`;
@@ -16,6 +20,28 @@
 //!   equivalent maps directly, "N.C." is kind `none`, and anything else is
 //!   kind `other` with the suffix as its `text` attribute.
 //! - Tempo via `<sound tempo="...">`.
+//! - Credits: composer, lyricist and arranger as `<creator>`s, copyright
+//!   as `<rights>`, the subtitle as a `<credit>` of type `subtitle`; part
+//!   abbreviations and MIDI programs (`<midi-instrument>`).
+//! - Lyrics (`<lyric>` by verse number, with syllabic and extenders; verse
+//!   labels have no place), slurs (with dotted/dashed line types; one level
+//!   per note), noteheads, grace-note slashes, cue notes and rests.
+//! - Text directions (`<words>`, at their position, placement and staff)
+//!   and rehearsal marks.
+//! - Technical marks (bowings, harmonics, open and stopped, fingerings,
+//!   string numbers), tablature string and fret, arpeggios, glissandos
+//!   (slides read as them), two-note tremolos (`<tremolo type="start">` /
+//!   `stop`, drawn at twice their value with a 2:1 time modification),
+//!   ottavas (`<octave-shift>`), sustain pedal (with changes) and lines
+//!   (`<dashes>`, `<bracket>`, with their words as the line's text): starts
+//!   are written before their note, stops after it.
+//! - Time signature symbols (common, cut, single number) and composite
+//!   meters (`3+2` over one beat type, or several beats/beat-type pairs);
+//!   clef changes partway through a measure; a stringed instrument's tuning
+//!   and capo (`<staff-details>`).
+//! - A transposing part's interval via `<transpose>` in its first
+//!   measure's `<attributes>` (whole octaves as `<octave-change>`); notes
+//!   and keys stay written. Only a part's first `<transpose>` is read.
 //! - Barline style (`<bar-style>`), repeats (`<repeat>`) and 1st/2nd endings
 //!   (`<ending>`, started on the left barline of the bracket's first measure
 //!   and stopped - `stop` if closed, `discontinue` if open - on the right
@@ -30,40 +56,43 @@
 //! Not modeled:
 //! - Only traditional (fifths-based) key signatures are supported;
 //!   non-traditional ones default to C major.
-//! - Only the first `<beats>`/`<beat-type>` pair of a (possibly composite)
-//!   time signature is used.
-//! - Cue notes are read as ordinary notes; unpitched percussion notes are
-//!   read as rests of the same duration.
+//! - Unpitched percussion notes are read as rests of the same duration;
+//!   cue notes lose their ties (MusicXML's cue notes have none).
+//! - A score is one piece: further [`scores_core::Score::pieces`] are lost.
 //! - Accidental *display* is not tracked separately from the pitch's
 //!   `alter` semitone value.
 //! - Articulation/ornament shapes and spans aren't tracked: breath marks and
 //!   caesuras are written with the default glyph, a `WavyLine` as a trill
 //!   line starting and stopping on its note (only a line's start is read),
 //!   and `Tremolo` as a single-note tremolo.
-//! - Grace-note slashes, dynamics before a rest (they move to the next
+//! - Dynamics before a rest (they move to the next
 //!   note), and chord symbols over a grace note or a non-first chord note
 //!   (they move to the next real event / the chord's first note) are lost.
 //! - Harmony: only the first harmony-chord of a stacked `<harmony>` is used;
 //!   Roman-numeral (`<numeral>`/`<function>`) harmonies, inversions and frame
 //!   diagrams are ignored; `<degree>` alterations are read by folding them
 //!   into the suffix text (`7` + flat 9 -> `7b9`) but never written.
+//!
+//! What a conversion drops or approximates (verse labels, nested slurs,
+//! work titles, ...) is counted per occurrence in the
+//! [`LossReport`] passed to `read_reporting`/`write_reporting`.
 
 mod read;
 mod write;
 
-use scores_core::{Format, FormatReader, FormatWriter, Result, Score};
+use scores_core::{Format, FormatReader, FormatWriter, LossReport, Result, Score};
 
 pub struct MusicXmlFormat;
 
 impl FormatReader for MusicXmlFormat {
-    fn read(&self, data: &[u8]) -> Result<Score> {
-        read::read(data)
+    fn read_reporting(&self, data: &[u8], losses: &mut LossReport) -> Result<Score> {
+        read::read(data, losses)
     }
 }
 
 impl FormatWriter for MusicXmlFormat {
-    fn write(&self, score: &Score) -> Result<Vec<u8>> {
-        write::write(score)
+    fn write_reporting(&self, score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+        write::write(score, losses)
     }
 }
 
@@ -88,7 +117,8 @@ mod tests {
     use scores_core::{
         Articulation, Barline, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Dynamic,
         Ending, Event, KeySignature, Measure, MeasureAttributes, Mode, Navigation, Note, NoteValue,
-        Ornament, Part, Pitch, Rest, Score, Step, Tempo, Tie, TimeSignature, Voice, Wedge,
+        Ornament, Part, Pitch, Rest, Score, Step, Tempo, Tie, TimeSignature, Transposition, Voice,
+        Wedge,
     };
 
     fn scale_score() -> Score {
@@ -105,18 +135,22 @@ mod tests {
             .collect();
 
         Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
             title: Some("Scale".to_string()),
             composer: Some("Anon.".to_string()),
             parts: vec![Part {
+                capo: 0,
+                tuning: Vec::new(),
+                staves: 1,
+                short_name: None,
                 id: "P1".to_string(),
                 name: Some("Piano".to_string()),
                 measures: vec![Measure::single_voice(
                     1,
                     MeasureAttributes {
-                        time_signature: Some(TimeSignature {
-                            beats: 4,
-                            beat_type: 4,
-                        }),
+                        lower_clefs: Vec::new(),
+                        time_signature: Some(TimeSignature::new(4, 4)),
                         key_signature: Some(KeySignature {
                             fifths: 0,
                             mode: Mode::Major,
@@ -126,6 +160,7 @@ mod tests {
                     },
                     events,
                 )],
+                instrument: Default::default(),
             }],
         }
     }
@@ -228,6 +263,7 @@ mod tests {
             Tie::None,
         ))];
         score.parts[0].measures[0].voices.push(Voice {
+            staff: 0,
             number: 2,
             events: bass_events,
         });
@@ -325,6 +361,52 @@ mod tests {
         assert!(reread_note.articulations.contains(&Articulation::Staccato));
         assert!(reread_note.ornaments.contains(&Ornament::TrillMark));
         assert!(reread_note.fermata);
+    }
+
+    #[test]
+    fn transposition_round_trips() {
+        let mut score = scale_score();
+        for transposition in [
+            Transposition {
+                diatonic: -1,
+                chromatic: -2,
+            },
+            // Tenor saxophone: a major ninth down, written with an
+            // octave-change.
+            Transposition {
+                diatonic: -8,
+                chromatic: -14,
+            },
+        ] {
+            score.parts[0].instrument.transposition = transposition;
+            let reread = round_trip(&score);
+            assert_eq!(reread.parts[0].instrument.transposition, transposition);
+            assert_eq!(
+                reread.parts[0].measures[0].attributes.key_signature,
+                score.parts[0].measures[0].attributes.key_signature
+            );
+        }
+        let text = String::from_utf8(MusicXmlFormat.write(&score).unwrap()).unwrap();
+        assert!(text.contains("<octave-change>-1</octave-change>"));
+    }
+
+    #[test]
+    fn transposition_without_diatonic_gets_nearest_interval() {
+        let score = read_measures(
+            r#"<measure number="1">
+              <attributes><divisions>1</divisions>
+                <transpose><chromatic>-9</chromatic></transpose>
+              </attributes>
+              <note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>
+            </measure>"#,
+        );
+        assert_eq!(
+            score.parts[0].instrument.transposition,
+            Transposition {
+                diatonic: -5,
+                chromatic: -9,
+            }
+        );
     }
 
     #[test]
@@ -860,5 +942,434 @@ mod tests {
                 vec![Navigation::DalSegno]
             ]
         );
+    }
+
+    #[test]
+    fn octave_clefs_round_trip() {
+        for clef in [
+            Clef::TrebleOctaveDown,
+            Clef::TrebleOctaveUp,
+            Clef::BassOctaveDown,
+            Clef::BassOctaveUp,
+        ] {
+            let mut score = scale_score();
+            score.parts[0].measures[0].attributes.clef = Some(clef);
+            let bytes = MusicXmlFormat.write(&score).unwrap();
+            let reread = MusicXmlFormat.read(&bytes).unwrap();
+            assert_eq!(reread.parts[0].measures[0].attributes.clef, Some(clef));
+        }
+    }
+
+    fn read_reporting(xml: &str) -> (Score, LossReport) {
+        let mut losses = LossReport::new();
+        let score = MusicXmlFormat
+            .read_reporting(xml.as_bytes(), &mut losses)
+            .unwrap();
+        (score, losses)
+    }
+
+    fn document(part_list: &str, measures: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+  {part_list}
+  <part id="P1">{measures}</part>
+</score-partwise>"#
+        )
+    }
+
+    const PART_LIST: &str =
+        r#"<part-list><score-part id="P1"><part-name>Music</part-name></score-part></part-list>"#;
+
+    #[test]
+    fn simple_score_loses_nothing() {
+        let mut losses = LossReport::new();
+        let bytes = MusicXmlFormat
+            .write_reporting(&scale_score(), &mut losses)
+            .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        MusicXmlFormat.read_reporting(&bytes, &mut losses).unwrap();
+        assert!(losses.is_empty(), "{losses}");
+
+        let notes: String = ["C", "D", "E", "F"].map(xml_quarter).concat();
+        let measure = format!(
+            r#"<measure number="1">{ATTRIBUTES}<direction><direction-type><dynamics><mf/></dynamics></direction-type><sound tempo="96"/></direction>{notes}</measure>"#
+        );
+        let (_, losses) = read_reporting(&document(PART_LIST, &measure));
+        assert!(losses.is_empty(), "{losses}");
+    }
+
+    #[test]
+    fn reports_what_reading_drops() {
+        let part_list = r#"<identification>
+    <creator type="composer">Anon.</creator>
+    <creator type="lyricist">Someone</creator>
+    <rights>Public domain</rights>
+  </identification>
+  <part-list><score-part id="P1"><part-name>Voice</part-name>
+    <midi-instrument id="P1-I1"><midi-program>53</midi-program></midi-instrument>
+  </score-part></part-list>"#;
+        let measure = r#"<measure number="1">
+  <attributes><divisions>4</divisions><key><fifths>0</fifths><mode>dorian</mode></key>
+    <time><beats>4</beats><beat-type>4</beat-type></time><staves>2</staves>
+    <clef number="1"><sign>C</sign><line>1</line></clef></attributes>
+  <direction><direction-type><rehearsal>A</rehearsal></direction-type></direction>
+  <direction><direction-type><words>dolce</words></direction-type></direction>
+  <note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type>
+    <notations><slur type="start"/><technical><fingering>1</fingering></technical></notations>
+    <lyric><text>la</text></lyric></note>
+  <note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type>
+    <notations><slur type="stop"/></notations><lyric><text>la</text></lyric></note>
+  <note><unpitched><display-step>E</display-step><display-octave>4</display-octave></unpitched><duration>4</duration><voice>1</voice><type>quarter</type></note>
+  <note><pitch><step>E</step><octave>4</octave></pitch><duration>8</duration><voice>1</voice><type>128th</type></note>
+</measure>"#;
+        let (score, losses) = read_reporting(&document(part_list, measure));
+        assert_eq!(score.composer.as_deref(), Some("Anon."));
+        assert_eq!(score.credits.lyricist.as_deref(), Some("Someone"));
+        assert_eq!(score.credits.copyright.as_deref(), Some("Public domain"));
+        assert_eq!(score.parts[0].instrument.midi_program, Some(52));
+        // Church modes, soprano clefs and 128ths are the model's own now.
+        let first = &score.parts[0].measures[0];
+        assert_eq!(
+            first.attributes.key_signature.map(|k| k.mode),
+            Some(Mode::Dorian)
+        );
+        assert_eq!(first.attributes.clef, Some(Clef::Soprano));
+        assert_eq!(score.parts[0].staves, 2);
+        assert_eq!(first.rehearsal_mark.as_deref(), Some("A"));
+        assert_eq!(first.directions[0].text, "dolce");
+        let Event::Note(c) = &first.voices[0].events[0] else {
+            panic!("expected a note");
+        };
+        assert_eq!(c.slur, scores_core::Slur::Start);
+        assert_eq!(c.technical, vec![scores_core::Technical::Fingering(1)]);
+        assert_eq!(c.lyrics[0].text, "la");
+        // Only the unpitched note is lost.
+        assert_eq!(
+            losses.get("unpitched percussion notes, read as rests"),
+            1,
+            "{losses}"
+        );
+        assert_eq!(losses.iter().count(), 1, "{losses}");
+        let Some(Event::Note(last)) = first.voices[0].events.last() else {
+            panic!("expected a note");
+        };
+        assert_eq!(last.duration.base, NoteValue::OneHundredTwentyEighth);
+    }
+
+    #[test]
+    fn navigation_words_and_sounded_metronome_are_not_losses() {
+        let measure = format!(
+            r#"<measure number="1">{ATTRIBUTES}
+  <direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>80</per-minute></metronome></direction-type><sound tempo="80"/></direction>
+  {}
+  <direction><direction-type><words>D.S. al Fine</words></direction-type></direction>
+</measure>"#,
+            xml_quarter("C")
+        );
+        let (_, losses) = read_reporting(&document(PART_LIST, &measure));
+        assert!(losses.is_empty(), "{losses}");
+    }
+
+    #[test]
+    fn reports_what_writing_drops() {
+        let mut score = scale_score();
+        score.parts[0].instrument.midi_program = Some(0);
+        let events = &mut score.parts[0].measures[0].voices[0].events;
+        if let Event::Note(note) = &mut events[0] {
+            note.slur = scores_core::Slur::Start;
+            note.notehead = scores_core::Notehead::Cross;
+        }
+        if let Event::Note(note) = &mut events[1] {
+            note.slur = scores_core::Slur::Stop;
+        }
+        let mut upper = quarter(Step::E);
+        upper.dynamic = Some(Dynamic::F);
+        events[2] = Event::Chord(vec![quarter(Step::C), upper]);
+
+        let mut losses = LossReport::new();
+        MusicXmlFormat.write_reporting(&score, &mut losses).unwrap();
+        // MIDI programs, slurs and noteheads are written; only a chord's
+        // first note carries its dynamic.
+        assert_eq!(losses.get("dynamics"), 1, "{losses}");
+        assert_eq!(losses.iter().count(), 1, "{losses}");
+    }
+
+    #[test]
+    fn grand_staff_round_trips() {
+        let mut right: Vec<Event> = [Step::C, Step::D, Step::E, Step::F]
+            .into_iter()
+            .map(|step| Event::Note(quarter(step)))
+            .collect();
+        if let Event::Note(note) = &mut right[2] {
+            note.pitch.octave = 3;
+            note.staff = Some(1);
+        }
+        let left = vec![Event::Note(Note::new(
+            Pitch::new(Step::C, 0, 3),
+            Duration::new(NoteValue::Whole),
+            Tie::None,
+        ))];
+        let mut attributes = MeasureAttributes {
+            time_signature: Some(TimeSignature::new(4, 4)),
+            clef: Some(Clef::Treble),
+            ..MeasureAttributes::default()
+        };
+        attributes.set_clef(1, Some(Clef::Bass));
+        let mut measure = Measure::single_voice(1, attributes, right);
+        measure.voices.push(Voice {
+            number: 5,
+            staff: 1,
+            events: left,
+        });
+        let original = Score {
+            parts: vec![Part {
+                id: "P1".into(),
+                staves: 2,
+                measures: vec![measure],
+                ..Part::default()
+            }],
+            ..Score::default()
+        };
+        let mut losses = LossReport::new();
+        let bytes = MusicXmlFormat
+            .write_reporting(&original, &mut losses)
+            .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        let reread = MusicXmlFormat.read(&bytes).unwrap();
+        let part = &reread.parts[0];
+        assert_eq!(part.staves, 2);
+        let measure = &part.measures[0];
+        assert_eq!(measure.attributes.clef_of(0), Some(Clef::Treble));
+        assert_eq!(measure.attributes.clef_of(1), Some(Clef::Bass));
+        assert_eq!(measure.voices, original.parts[0].measures[0].voices);
+    }
+
+    #[test]
+    fn beams_and_stems_round_trip() {
+        let eighth = |step, beam| {
+            let mut n = Note::new(
+                Pitch::new(step, 0, 4),
+                Duration::new(NoteValue::Eighth),
+                Tie::None,
+            );
+            n.beam = beam;
+            n.stem = Some(scores_core::Stem::Down);
+            Event::Note(n)
+        };
+        use scores_core::Beam::{Begin, Continue, End};
+        let mut score = scale_score();
+        let events = vec![
+            eighth(Step::C, Some(Begin)),
+            eighth(Step::D, Some(Continue)),
+            eighth(Step::E, Some(End)),
+            eighth(Step::F, None),
+            Event::Rest(Rest::new(Duration::new(NoteValue::Half))),
+        ];
+        score.parts[0].measures[0].voices[0].events = events.clone();
+        let reread = round_trip(&score);
+        assert_eq!(reread.parts[0].measures[0].voices[0].events, events);
+    }
+
+    #[test]
+    fn round_trips_every_model_feature_musicxml_has() {
+        use scores_core::{
+            Arpeggio, CompositeMeter, Credits, Direction, LineStyle, Lyric, Notehead, Placement,
+            Slur, Spanner, SpannerKind, Syllabic, TabPosition, Technical, TimeSymbol,
+        };
+        let q = |step, octave| {
+            Note::new(
+                Pitch::new(step, 0, octave),
+                Duration::new(NoteValue::Quarter),
+                Tie::None,
+            )
+        };
+        // Measure 1 (4/4, C): lyrics, a dotted slur, a fingering, a cross
+        // notehead, an 8va over two notes and a pedal with a change.
+        let mut a = q(Step::C, 5);
+        a.lyrics = vec![Lyric {
+            verse: 1,
+            text: "Hal".into(),
+            syllabic: Syllabic::Begin,
+            extend: false,
+            label: None,
+        }];
+        a.slur = Slur::Start;
+        a.slur_style = LineStyle::Dotted;
+        a.technical = vec![Technical::Fingering(3), Technical::UpBow];
+        a.spanners = vec![
+            Spanner::start(SpannerKind::Ottava(1)),
+            Spanner::start(SpannerKind::Pedal { line: true }),
+        ];
+        let mut b = q(Step::D, 5);
+        b.lyrics = vec![Lyric {
+            verse: 1,
+            text: "lo".into(),
+            syllabic: Syllabic::End,
+            extend: true,
+            label: None,
+        }];
+        b.slur = Slur::Stop;
+        b.notehead = Notehead::Cross;
+        // A pedal change (written before the note) reads before the
+        // ottava's end (written after it); the order means nothing.
+        b.spanners = vec![
+            Spanner::stop(SpannerKind::Pedal { line: true }),
+            Spanner::start(SpannerKind::Pedal { line: true }),
+            Spanner::stop(SpannerKind::Ottava(1)),
+        ];
+        let mut c = q(Step::E, 4);
+        c.spanners = vec![
+            Spanner::start(SpannerKind::Glissando { wavy: true }),
+            Spanner::start(SpannerKind::Line {
+                style: LineStyle::Dashed,
+                text: Some("cresc.".into()),
+            }),
+        ];
+        let mut d = q(Step::G, 4);
+        d.spanners = vec![
+            Spanner::stop(SpannerKind::Glissando { wavy: true }),
+            Spanner::stop(SpannerKind::Pedal { line: true }),
+            Spanner::stop(SpannerKind::Line {
+                style: LineStyle::Dashed,
+                text: None,
+            }),
+        ];
+        let mut first = Measure::single_voice(
+            1,
+            MeasureAttributes {
+                time_signature: Some(TimeSignature {
+                    symbol: TimeSymbol::Common,
+                    ..TimeSignature::new(4, 4)
+                }),
+                clef: Some(Clef::Treble),
+                ..MeasureAttributes::default()
+            },
+            vec![
+                Event::Note(a),
+                Event::Note(b),
+                Event::Note(c),
+                Event::Note(d),
+            ],
+        );
+        first.rehearsal_mark = Some("A".into());
+        first.directions.push(Direction {
+            position: 2.0,
+            text: "dolce".into(),
+            placement: Placement::Below,
+            staff: 0,
+        });
+        first.clef_changes.push(scores_core::ClefChange {
+            position: 3.0,
+            clef: Clef::Bass,
+            staff: 0,
+        });
+
+        // Measure 2 (3+2/8): a rolled chord with tab positions, a slashed
+        // grace note, a cue note and a two-note tremolo.
+        let mut chord = vec![q(Step::C, 4), q(Step::E, 4)];
+        chord[0].duration = Duration::new(NoteValue::Eighth);
+        chord[1].duration = Duration::new(NoteValue::Eighth);
+        chord[0].arpeggio = Some(Arpeggio::Up);
+        chord[0].tab = Some(TabPosition { string: 5, fret: 3 });
+        chord[1].tab = Some(TabPosition { string: 4, fret: 2 });
+        let mut grace = q(Step::D, 4);
+        grace.grace = true;
+        grace.grace_slash = true;
+        grace.duration = Duration::new(NoteValue::Eighth);
+        let mut cue = q(Step::F, 4);
+        cue.cue = true;
+        cue.duration = Duration::new(NoteValue::Eighth);
+        let mut t1 = q(Step::C, 4);
+        t1.duration = Duration::new(NoteValue::Eighth);
+        t1.ornaments = vec![scores_core::Ornament::TremoloPair(2)];
+        let mut t2 = q(Step::G, 4);
+        t2.duration = Duration::new(NoteValue::Eighth);
+        let mut cue_rest = Rest::new(Duration::new(NoteValue::Eighth));
+        cue_rest.cue = true;
+        let second = Measure::single_voice(
+            2,
+            MeasureAttributes {
+                time_signature: Some(TimeSignature {
+                    composite: CompositeMeter::new(&[(3, 8), (2, 8)]),
+                    ..TimeSignature::new(5, 8)
+                }),
+                ..MeasureAttributes::default()
+            },
+            vec![
+                Event::Chord(chord),
+                Event::Note(grace),
+                Event::Note(cue),
+                Event::Note(t1),
+                Event::Note(t2),
+                Event::Rest(cue_rest),
+            ],
+        );
+
+        let original = Score {
+            title: Some("Song".into()),
+            composer: Some("Composer".into()),
+            credits: Credits {
+                subtitle: Some("for voice".into()),
+                lyricist: Some("Poet".into()),
+                arranger: Some("Arranger".into()),
+                copyright: Some("© 2026".into()),
+            },
+            parts: vec![Part {
+                id: "P1".into(),
+                name: Some("Guitar".into()),
+                short_name: Some("Gtr.".into()),
+                measures: vec![first, second],
+                instrument: scores_core::Instrument {
+                    midi_program: Some(24),
+                    ..Default::default()
+                },
+                tuning: [
+                    (Step::E, 4),
+                    (Step::B, 3),
+                    (Step::G, 3),
+                    (Step::D, 3),
+                    (Step::A, 2),
+                    (Step::E, 2),
+                ]
+                .into_iter()
+                .map(|(step, octave)| Pitch::new(step, 0, octave))
+                .collect(),
+                capo: 2,
+                ..Part::default()
+            }],
+            ..Score::default()
+        };
+        let mut losses = LossReport::new();
+        let bytes = MusicXmlFormat
+            .write_reporting(&original, &mut losses)
+            .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        let mut losses = LossReport::new();
+        let back = MusicXmlFormat.read_reporting(&bytes, &mut losses).unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        assert_eq!(back.credits, original.credits);
+        let (part, expected) = (&back.parts[0], &original.parts[0]);
+        assert_eq!(part.short_name, expected.short_name);
+        assert_eq!(part.instrument, expected.instrument);
+        assert_eq!(part.tuning, expected.tuning);
+        assert_eq!(part.capo, 2);
+        for (m, (read, written)) in part.measures.iter().zip(&expected.measures).enumerate() {
+            assert_eq!(read.voices, written.voices, "measure {}", m + 1);
+            assert_eq!(read.directions, written.directions, "measure {}", m + 1);
+            assert_eq!(read.clef_changes, written.clef_changes, "measure {}", m + 1);
+            assert_eq!(
+                read.rehearsal_mark,
+                written.rehearsal_mark,
+                "measure {}",
+                m + 1
+            );
+            assert_eq!(
+                read.attributes.time_signature,
+                written.attributes.time_signature,
+                "measure {}",
+                m + 1
+            );
+        }
     }
 }

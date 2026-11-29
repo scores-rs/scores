@@ -1,20 +1,39 @@
-//! MEI (Music Encoding Initiative) plugin.
+//! MEI (Music Encoding Initiative) plugin, on top of [`mei_scores`], which
+//! reads and writes the MEI XML itself. This crate only translates between
+//! that document model and a [`scores_core::Score`]. It uses a deliberately
+//! small, self-consistent *subset* of real MEI (`<mei><music><body><mdiv>
+//! <score>...`, `pname`/`oct`/`dur`/`dots`/`accid.ges`/`tie` attributes,
+//! `<tuplet num="" numbase="">` containers, etc.) rather than the full
+//! ODD-defined schema - enough to round-trip a [`scores_core::Score`], not to
+//! validate against arbitrary MEI files.
 //!
-//! There is no mature MEI crate on crates.io, so unlike the MusicXML and ABC
-//! plugins this one talks XML directly via [`quick_xml`]. It reads and
-//! writes a deliberately small, self-consistent *subset* of real MEI
-//! (`<mei><music><body><mdiv><score>...`, `pname`/`oct`/`dur`/`dots`/
-//! `accid.ges`/`tie` attributes, `<tuplet num="" numbase="">` containers,
-//! etc.) rather than the full ODD-defined schema - enough to round-trip a
-//! [`scores_core::Score`], not to validate against arbitrary MEI files.
-//!
-//! Multiple simultaneous voices are separate `<layer n="...">` elements
-//! within a `<staff>` - each layer's own content is already sequential and
-//! independent, so (unlike MusicXML) no `<backup>`-style rewind is needed.
+//! Structure:
+//! - Each piece ([`scores_core::Score::pieces`]) is an `<mdiv>` of its own;
+//!   every `<score>` read, nested `<mdiv>`s included, is one piece.
+//!   `<mdiv>` carries no title, so further pieces' titles are lost.
+//! - A single-staff part is a `<staffDef>`; a multi-staff part is a nested
+//!   `<staffGrp>` of `<staffDef>`s, each labeled with the part's name. On
+//!   read, a nested group of two or more `<staffDef>`s that all have the
+//!   same `@label`, or two without one (a grand staff), is one part; other
+//!   groups are a part per staff. Staves are numbered through the score.
+//! - Each voice is a `<layer n="...">` (its voice number) in the `<staff>`
+//!   it sits on ([`scores_core::Voice::staff`]); layers are independent, so
+//!   (unlike MusicXML) no `<backup>`-style rewind is needed. Where two
+//!   staves of a part number their layers alike, the lower one's voices
+//!   are renumbered after the upper one's. MEI notes can't change staff,
+//!   so cross-staff notes are written on their voice's staff (reported).
+//! - A transposing part's interval is `@trans.diat`/`@trans.semi` on its
+//!   `<staffDef>`s; notes and keys stay written. Without `@trans.diat`, the
+//!   nearest interval of `@trans.semi` semitones is read.
 //!
 //! Notations, as written:
-//! - Grace notes: `@grace="unacc"` (any `@grace` value reads as grace, also
-//!   on a `<chord>`).
+//! - Grace notes: `@grace="acc"` with a slash (an acciaccatura), else
+//!   `"unacc"` (any `@grace` value reads as grace, also on a `<chord>`).
+//! - Beams set by hand ([`scores_core::Note::beam`]): `<beam>` around the
+//!   group (rests may sit inside it), nested in or around `<tuplet>`s as
+//!   long as neither cuts the other (a beam that would is reported). On
+//!   read, the outermost `<beam>` makes a group; notes outside one have no
+//!   beam set.
 //! - Chord symbols: `<harm>` holding the [`scores_core::ChordSymbol`] text
 //!   form (`Cmaj7`, `F#m7b5/E`, `N.C.`); text that doesn't parse as a chord
 //!   symbol is ignored on read.
@@ -26,22 +45,31 @@
 //! - Articulations: `<artic artic="...">` children of `<note>`, using MEI's
 //!   `data.ARTICULATION` codes (breath mark/caesura use this plugin's own
 //!   `breath`/`caes`, since real MEI has separate elements for those).
+//! - Technical marks: bowings, harmonics and open/stopped marks are
+//!   `<artic>` too (`upbow`, `dnbow`, `harm`, `open`, `stop`); fingerings,
+//!   string numbers and others are lost.
 //! - Ornaments: `<trill>`, `<mordent form="lower|upper">`, `<turn
 //!   form="lower|upper">`, or this plugin's own generic `<ornam type="...">`
-//!   for the rest (tremolo with `count`), nested inside `<note>` - not valid
-//!   real MEI, where these are `@startid` control events (and a tremolo is a
-//!   `<bTrem>` container).
+//!   for the rest (tremolo with `count`, a two-note tremolo as
+//!   `type="tremolo-pair"` on its first note), nested inside `<note>` - not
+//!   valid real MEI, where these are `@startid` control events (and
+//!   tremolos are `<bTrem>`/`<fTrem>` containers).
 //! - Fermatas: `@fermata="above"` on `<note>`/`<rest>`.
+//! - Text directions: `<dir>` after the staves, with `@staff` and the
+//!   `@tstamp` of their position. `<dir>` has no `@place` here, so
+//!   directions below the staff are reported and read back above it. A
+//!   `<dir>` whose text reads as a navigation mark ("D.C.", "Fine") is
+//!   taken for one.
 //!
-//! On read, real MEI control events (`<harm>`, `<dynam>`, `<hairpin>`,
-//! `<fermata>`, `<trill>`, `<mordent>`, `<turn>`, `<ornam>`) placed after the
-//! staves are also understood: they're resolved against the measure's
-//! `xml:id`s via `@startid` (and `@endid` for a hairpin's stop), or via
-//! `@tstamp`/`@staff` (the event starting at that beat, else the latest one
-//! before it). A hairpin crossing a barline (`@tstamp2="1m+..."`) only gets
-//! its start. `@artic`/`@fermata` attributes, `<artic>`/`@fermata` on a
-//! `<chord>` (applied to its first note) and markings nested inside
-//! `<note>`/`<rest>` all read too.
+//! On read, real MEI control events (`<harm>`, `<dynam>`, `<dir>`,
+//! `<hairpin>`, `<fermata>`, `<trill>`, `<mordent>`, `<turn>`, `<ornam>`)
+//! placed after the staves are also understood: they're resolved against
+//! the measure's `xml:id`s via `@startid` (and `@endid` for a hairpin's
+//! stop), or via `@tstamp`/`@staff` (the event starting at that beat, else
+//! the latest one before it; a direction keeps its beat). A hairpin's
+//! `@tstamp2="<n>m+<beat>"` ends it `n` measures later. `@artic`/`@fermata`
+//! attributes, `<artic>`/`@fermata` on a `<chord>` (applied to its first
+//! note) and markings nested inside `<note>`/`<rest>` all read too.
 //!
 //! Measure-level marks:
 //! - Repeats use `@left="rptstart"`/`@right="rptend"` on `<measure>` (with a
@@ -51,6 +79,7 @@
 //! - Barline styles are `@right` (`dbl`, `end`, `heavy`, `dblheavy`,
 //!   `dotted`, `dashed`, `invis`); MEI has no heavy-light, tick or short
 //!   barline, so those use this plugin's own `heavyLight`/`tick`/`short`.
+//!   On read, a styled `@left` is the barline ending the measure before.
 //! - Endings are real `<ending n="1">` containers wrapping every measure
 //!   the bracket spans, with `@lendsym="angledown"` for a closed bracket
 //!   and `"none"` for an open one. `<ending>`s can't nest, so one is cut
@@ -60,35 +89,50 @@
 //!   one per navigation mark of the measure.
 //!   On read, a `<dir>` with recognizable text ("D.S. al Coda", "Fine", ...)
 //!   and older versions' invented `<navigation type="...">` also work.
+//! - Clef, key and meter changes at a measure's start are bare `<clef>`,
+//!   `<keySig>`, `<meterSig>` elements at the start of each staff's first
+//!   layer (rather than a nested `<scoreDef>`, which is read too); a clef
+//!   change partway through a measure is a `<clef>` before the event it
+//!   precedes. On read, a `<clef>` after a layer's last event counts from
+//!   the next measure.
 //!
 //! Known simplifications, beyond the ones shared with the other plugins:
 //! - `<meiHead>` is reduced to `<title>`/`<composer>` under `<titleStmt>`
-//!   (`<composer>` as a direct child is not valid full MEI).
+//!   (`<composer>` as a direct child is not valid full MEI); titles outside
+//!   `<meiHead>` aren't read, and further credits (subtitle, lyricist,
+//!   arranger, copyright) are lost.
 //! - Part names and initial clef/key/meter are stored as plain attributes
 //!   on `<staffDef>` (real MEI uses a `<label>` child element and the
-//!   values are otherwise the same).
-//! - Mid-score clef/key/meter changes are written as bare `<clef>`,
-//!   `<keySig>`, `<meterSig>` elements at the start of the first layer,
-//!   rather than a nested `<scoreDef>`.
-//! - Tempo is not carried (no `<tempo>` support).
+//!   values are otherwise the same); short names are lost.
+//! - `mei_scores` has no slurs, lyrics, tempo, rehearsal marks, noteheads,
+//!   stems, cue sizes, arpeggios, lines (ottavas, pedals, glissandos),
+//!   tablature, MIDI programs, meter symbols or composite meters: all of
+//!   these are reported lost when written. Stem directions are dropped
+//!   without a report, like other layout.
+//!
+//! What a conversion drops or approximates is counted per occurrence in the
+//! [`LossReport`] passed to `read_reporting`/`write_reporting`; on read that
+//! includes elements the backend doesn't model at all (slurs, lyrics,
+//! `<tempo>`, ...), found by a light scan of the XML.
 
 mod convert;
 mod read;
+mod scan;
 mod write;
 
-use scores_core::{Format, FormatReader, FormatWriter, Result, Score};
+use scores_core::{Format, FormatReader, FormatWriter, LossReport, Result, Score};
 
 pub struct MeiFormat;
 
 impl FormatReader for MeiFormat {
-    fn read(&self, data: &[u8]) -> Result<Score> {
-        read::read(data)
+    fn read_reporting(&self, data: &[u8], losses: &mut LossReport) -> Result<Score> {
+        read::read(data, losses)
     }
 }
 
 impl FormatWriter for MeiFormat {
-    fn write(&self, score: &Score) -> Result<Vec<u8>> {
-        write::write(score)
+    fn write_reporting(&self, score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
+        write::write(score, losses)
     }
 }
 
@@ -112,7 +156,8 @@ mod tests {
     use scores_core::{
         Articulation, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Duration, Dynamic,
         Ending, Event, KeySignature, Measure, MeasureAttributes, Mode, Navigation, Note, NoteValue,
-        Ornament, Part, Pitch, Rest, Score, Step, Tie, TimeSignature, Tuplet, Voice, Wedge,
+        Ornament, Part, Pitch, Rest, Score, Step, Tie, TimeSignature, Transposition, Tuplet, Voice,
+        Wedge,
     };
 
     fn scale_score() -> Score {
@@ -129,18 +174,22 @@ mod tests {
             .collect();
 
         Score {
+            pieces: Vec::new(),
+            credits: Default::default(),
             title: Some("Scale".to_string()),
             composer: Some("Anon.".to_string()),
             parts: vec![Part {
+                capo: 0,
+                tuning: Vec::new(),
+                staves: 1,
+                short_name: None,
                 id: "P1".to_string(),
                 name: Some("Piano".to_string()),
                 measures: vec![Measure::single_voice(
                     1,
                     MeasureAttributes {
-                        time_signature: Some(TimeSignature {
-                            beats: 4,
-                            beat_type: 4,
-                        }),
+                        lower_clefs: Vec::new(),
+                        time_signature: Some(TimeSignature::new(4, 4)),
                         key_signature: Some(KeySignature {
                             fifths: 2,
                             mode: Mode::Major,
@@ -150,6 +199,7 @@ mod tests {
                     },
                     events,
                 )],
+                instrument: Default::default(),
             }],
         }
     }
@@ -161,6 +211,28 @@ mod tests {
         assert!(text.contains("<mei"));
         assert!(text.contains("<title>Scale</title>"));
         assert!(text.contains("key.sig=\"2s\""));
+    }
+
+    #[test]
+    fn transposition_round_trips() {
+        let mut score = scale_score();
+        let tenor_sax = Transposition {
+            diatonic: -8,
+            chromatic: -14,
+        };
+        score.parts[0].instrument.transposition = tenor_sax;
+        let text = String::from_utf8(MeiFormat.write(&score).unwrap()).unwrap();
+        assert!(
+            text.contains(r#"trans.diat="-8" trans.semi="-14""#),
+            "{text}"
+        );
+        assert_eq!(
+            round_trip(&score).parts[0].instrument.transposition,
+            tenor_sax
+        );
+
+        let concert = round_trip(&scale_score());
+        assert!(concert.parts[0].instrument.transposition.is_none());
     }
 
     #[test]
@@ -274,6 +346,7 @@ mod tests {
             Tie::None,
         ))];
         score.parts[0].measures[0].voices.push(Voice {
+            staff: 0,
             number: 2,
             events: bass_events,
         });
@@ -754,6 +827,49 @@ mod tests {
     }
 
     #[test]
+    fn hairpin_ends_on_its_own_staff() {
+        let layer = |staff: u32| {
+            format!(
+                r#"<staff n="{staff}"><layer n="1">
+                  <note xml:id="s{staff}a" pname="c" oct="4" dur="4"/>
+                  <note xml:id="s{staff}b" pname="d" oct="4" dur="4"/>
+                  <note pname="e" oct="4" dur="4"/>
+                  <note pname="f" oct="4" dur="4"/>
+                </layer></staff>"#
+            )
+        };
+        let doc = mei_doc(&format!(
+            r##"<measure n="1">{}{}
+              <hairpin form="cres" startid="#s2a" tstamp2="0m+3"/>
+              <hairpin staff="2" form="dim" startid="#s2b" tstamp2="0m+4"/>
+            </measure>"##,
+            layer(1),
+            layer(2)
+        ));
+        let score = MeiFormat.read(&doc).unwrap();
+        let wedges = |part: usize| -> Vec<Option<Wedge>> {
+            score.parts[part].measures[0].voices[0]
+                .events
+                .iter()
+                .map(|e| match e {
+                    Event::Note(n) => n.wedge,
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(wedges(0), [None; 4]);
+        assert_eq!(
+            wedges(1),
+            [
+                Some(Wedge::CrescendoStart),
+                Some(Wedge::DiminuendoStart),
+                Some(Wedge::Stop),
+                Some(Wedge::Stop),
+            ]
+        );
+    }
+
+    #[test]
     fn reads_real_mei_grace_chords_repeats_endings_and_navigation() {
         let layer =
             r#"<staff n="1"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>"#;
@@ -828,5 +944,437 @@ mod tests {
             panic!()
         };
         assert!(rest.fermata);
+    }
+
+    #[test]
+    fn octave_clefs_round_trip() {
+        for clef in [
+            Clef::TrebleOctaveDown,
+            Clef::TrebleOctaveUp,
+            Clef::BassOctaveDown,
+            Clef::BassOctaveUp,
+        ] {
+            let mut score = scale_score();
+            score.parts[0].measures[0].attributes.clef = Some(clef);
+            let bytes = MeiFormat.write(&score).unwrap();
+            let reread = MeiFormat.read(&bytes).unwrap();
+            assert_eq!(reread.parts[0].measures[0].attributes.clef, Some(clef));
+        }
+    }
+
+    fn read_reporting(doc: &[u8]) -> (Score, LossReport) {
+        let mut losses = LossReport::new();
+        let score = MeiFormat.read_reporting(doc, &mut losses).unwrap();
+        (score, losses)
+    }
+
+    #[test]
+    fn simple_score_loses_nothing() {
+        let mut losses = LossReport::new();
+        let bytes = MeiFormat
+            .write_reporting(&scale_score(), &mut losses)
+            .unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        MeiFormat.read_reporting(&bytes, &mut losses).unwrap();
+        assert!(losses.is_empty(), "{losses}");
+
+        let doc = mei_doc(
+            r##"<measure n="1">
+              <staff n="1"><layer n="1">
+                <note xml:id="n1" pname="c" oct="4" dur="4"/>
+                <beam><note pname="d" oct="4" dur="8" accid="s" accid.ges="s"/><note pname="e" oct="4" dur="8"/></beam>
+                <rest dur="4"/>
+                <note xml:id="n2" pname="f" oct="4" dur="4"><accid accid="n"/></note>
+              </layer></staff>
+              <dynam staff="1" startid="#n1">mf</dynam>
+              <hairpin staff="1" form="dim" startid="#n1" endid="#n2"/>
+            </measure>"##,
+        );
+        let (_, losses) = read_reporting(&doc);
+        assert!(losses.is_empty(), "{losses}");
+    }
+
+    #[test]
+    fn reports_what_reading_drops() {
+        let doc = r##"<?xml version="1.0" encoding="UTF-8"?>
+<mei xmlns="http://www.music-encoding.org/ns/mei" meiversion="5.0">
+  <meiHead><fileDesc><titleStmt>
+    <title>Song</title><composer>Anon.</composer><lyricist>Someone</lyricist>
+  </titleStmt></fileDesc></meiHead>
+  <music><body><mdiv><score>
+    <scoreDef meter.count="3" meter.unit="4"><staffGrp>
+      <staffDef n="1" lines="5" clef.shape="C" clef.line="1" key.sig="1s" key.mode="dorian"/>
+    </staffGrp></scoreDef>
+    <section><measure n="1">
+      <staff n="1"><layer n="1">
+        <note xml:id="n1" pname="c" oct="4" dur="4"><verse><syl>la</syl></verse></note>
+        <note xml:id="n2" pname="f" oct="4" dur="4" accid="s"/>
+        <note pname="g" oct="4" dur="breve"/>
+      </layer></staff>
+      <slur staff="1" startid="#n1" endid="#n2"/>
+      <tempo staff="1" tstamp="1">Andante</tempo>
+      <dir staff="1" tstamp="1">dolce</dir>
+      <hairpin staff="1" form="cres" startid="#n1" tstamp2="1m+1"/>
+    </measure></section>
+  </score></mdiv></body></music>
+</mei>"##;
+        let (score, losses) = read_reporting(doc.as_bytes());
+        assert_eq!(score.composer.as_deref(), Some("Anon."));
+        assert_eq!(losses.get("lyricists"), 1, "{losses}");
+        assert_eq!(losses.get("time signatures"), 1, "{losses}");
+        // Soprano clefs and church modes are the model's own now.
+        let attributes = &score.parts[0].measures[0].attributes;
+        assert_eq!(attributes.clef, Some(scores_core::Clef::Soprano));
+        assert_eq!(
+            attributes.key_signature.map(|k| k.mode),
+            Some(scores_core::Mode::Dorian)
+        );
+        assert_eq!(losses.get("lyrics"), 1, "{losses}");
+        assert_eq!(losses.get("accidentals"), 1, "{losses}");
+        assert_eq!(losses.get("breves, read as quarters"), 1, "{losses}");
+        assert_eq!(losses.get("slurs"), 1, "{losses}");
+        assert_eq!(losses.get("tempo changes"), 1, "{losses}");
+        // `<dir>` is a text direction now, at its beat.
+        assert_eq!(
+            score.parts[0].measures[0].directions,
+            vec![scores_core::Direction {
+                position: 0.0,
+                text: "dolce".into(),
+                placement: scores_core::Placement::Above,
+                staff: 0,
+            }]
+        );
+        // The hairpin would end in a measure that isn't there.
+        assert_eq!(losses.get("hairpin ends past the barline"), 1, "{losses}");
+        assert_eq!(losses.iter().count(), 8, "{losses}");
+    }
+
+    #[test]
+    fn reports_unplaceable_control_events() {
+        let doc = mei_doc(
+            r##"<measure n="1">
+              <staff n="1"><layer n="1">
+                <rest xml:id="r1" dur="1"/>
+              </layer></staff>
+              <dynam staff="1" startid="#r1">p</dynam>
+              <trill staff="1" startid="#missing"/>
+            </measure>"##,
+        );
+        let (_, losses) = read_reporting(&doc);
+        assert_eq!(losses.get("dynamics"), 1, "{losses}");
+        assert_eq!(losses.get("ornaments"), 1, "{losses}");
+    }
+
+    #[test]
+    fn reports_what_writing_drops() {
+        let mut score = scale_score();
+        score.parts[0].instrument.midi_program = Some(0);
+        let measure = &mut score.parts[0].measures[0];
+        measure.attributes.tempo = Some(scores_core::Tempo { bpm: 90.0 });
+        measure.barline.repeat_end = Some(2);
+        measure.barline.kind = BarlineType::HeavyHeavy;
+        let events = &mut measure.voices[0].events;
+        if let Event::Note(note) = &mut events[0] {
+            note.slur = scores_core::Slur::Start;
+            note.notehead = scores_core::Notehead::Diamond;
+        }
+        if let Event::Note(note) = &mut events[1] {
+            note.slur = scores_core::Slur::Stop;
+        }
+
+        let mut losses = LossReport::new();
+        MeiFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("MIDI programs"), 1, "{losses}");
+        assert_eq!(losses.get("tempo marks"), 1, "{losses}");
+        assert_eq!(losses.get("barline styles at repeat ends"), 1, "{losses}");
+        assert_eq!(losses.get("slurs"), 1, "{losses}");
+        assert_eq!(losses.get("noteheads"), 1, "{losses}");
+        assert_eq!(losses.iter().count(), 5, "{losses}");
+    }
+
+    fn note_of(step: Step, octave: i8, value: NoteValue) -> Note {
+        Note::new(Pitch::new(step, 0, octave), Duration::new(value), Tie::None)
+    }
+
+    fn write_quietly(score: &Score) -> Vec<u8> {
+        let mut losses = LossReport::new();
+        let bytes = MeiFormat.write_reporting(score, &mut losses).unwrap();
+        assert!(losses.is_empty(), "{losses}");
+        bytes
+    }
+
+    fn read_quietly(bytes: &[u8]) -> Score {
+        let (score, losses) = read_reporting(bytes);
+        assert!(losses.is_empty(), "{losses}");
+        score
+    }
+
+    #[test]
+    fn multi_staff_parts_round_trip() {
+        use scores_core::{ClefChange, Direction, Placement};
+        let mut score = scale_score();
+        let piano = &mut score.parts[0];
+        piano.staves = 2;
+        piano.measures[0].attributes.set_clef(1, Some(Clef::Bass));
+        piano.measures[0].voices.push(Voice {
+            number: 2,
+            staff: 1,
+            events: vec![Event::Note(note_of(Step::C, 3, NoteValue::Whole))],
+        });
+        piano.measures[0].clef_changes.push(ClefChange {
+            position: 2.0,
+            clef: Clef::Alto,
+            staff: 0,
+        });
+        piano.measures[0].directions.push(Direction {
+            position: 1.0,
+            text: "dolce".into(),
+            placement: Placement::Above,
+            staff: 1,
+        });
+        // Measure 2: the top staff back to treble, the lower one to
+        // treble too, and a voice only on the lower staff.
+        let mut second = Measure::single_voice(
+            2,
+            MeasureAttributes::default(),
+            vec![Event::Note(note_of(Step::G, 4, NoteValue::Whole))],
+        );
+        second.attributes.set_clef(0, Some(Clef::Treble));
+        second.attributes.set_clef(1, Some(Clef::Treble));
+        second.voices[0].staff = 1;
+        second.voices[0].number = 2;
+        piano.measures.push(second);
+        let mut violin = scale_score().parts.remove(0);
+        violin.id = "P2".into();
+        violin.name = Some("Violin".into());
+        violin.measures.push(Measure::single_voice(
+            2,
+            MeasureAttributes::default(),
+            vec![Event::Rest(Rest::new(Duration::new(NoteValue::Whole)))],
+        ));
+        score.parts.push(violin);
+
+        let bytes = write_quietly(&score);
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("<staffGrp>").count(), 2, "{text}");
+        assert!(
+            text.contains(r#"<dir staff="2" tstamp="2">dolce</dir>"#),
+            "{text}"
+        );
+        let reread = read_quietly(&bytes);
+        assert_eq!(reread.parts, score.parts);
+    }
+
+    #[test]
+    fn cross_staff_notes_are_reported() {
+        let mut score = scale_score();
+        score.parts[0].staves = 2;
+        if let Event::Note(note) = &mut score.parts[0].measures[0].voices[0].events[0] {
+            note.staff = Some(1);
+        }
+        let mut losses = LossReport::new();
+        let bytes = MeiFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("cross-staff notes"), 1, "{losses}");
+        assert_eq!(losses.iter().count(), 1, "{losses}");
+        assert_eq!(MeiFormat.read(&bytes).unwrap().parts[0].staves, 2);
+    }
+
+    #[test]
+    fn reads_grand_staves_and_score_def_changes() {
+        let doc = br#"<?xml version="1.0" encoding="UTF-8"?>
+<mei xmlns="http://www.music-encoding.org/ns/mei" meiversion="5.0">
+  <music><body><mdiv><score>
+    <scoreDef><staffGrp>
+      <staffDef n="1" lines="5" label="Flute" clef.shape="G" clef.line="2" meter.count="4" meter.unit="4"/>
+      <staffGrp>
+        <staffDef n="2" lines="5" clef.shape="G" clef.line="2" meter.count="4" meter.unit="4"/>
+        <staffDef n="3" lines="5" clef.shape="F" clef.line="4" meter.count="4" meter.unit="4"/>
+      </staffGrp>
+    </staffGrp></scoreDef>
+    <section>
+      <measure n="1">
+        <staff n="1"><layer n="1"><note pname="c" oct="5" dur="1"/></layer></staff>
+        <staff n="2"><layer n="1"><note pname="e" oct="4" dur="1"/></layer></staff>
+        <staff n="3"><layer n="1"><note pname="c" oct="3" dur="1"/></layer></staff>
+      </measure>
+      <scoreDef><staffGrp><staffDef n="3" clef.shape="G" clef.line="2"/></staffGrp></scoreDef>
+      <measure n="2" left="dbl">
+        <staff n="1"><layer n="1"><note pname="c" oct="5" dur="1"/></layer></staff>
+        <staff n="2"><layer n="1"><note pname="e" oct="4" dur="1"/></layer></staff>
+        <staff n="3"><layer n="1"><note pname="c" oct="4" dur="1"/></layer></staff>
+      </measure>
+    </section>
+  </score></mdiv></body></music>
+</mei>"#;
+        let score = read_quietly(doc);
+        assert_eq!(score.parts.len(), 2);
+        let piano = &score.parts[1];
+        assert_eq!((piano.id.as_str(), piano.staves), ("P2", 2));
+        let first = &piano.measures[0];
+        assert_eq!(first.attributes.clef_of(1), Some(Clef::Bass));
+        // Both staves' layer 1: the lower one's is renumbered.
+        let voices: Vec<_> = first.voices.iter().map(|v| (v.number, v.staff)).collect();
+        assert_eq!(voices, [(1, 0), (2, 1)]);
+        let second = &piano.measures[1].attributes;
+        assert_eq!((second.clef, second.clef_of(1)), (None, Some(Clef::Treble)));
+        // `left="dbl"` is the barline ending measure 1.
+        assert_eq!(
+            score.parts[0].measures[0].barline.kind,
+            BarlineType::LightLight
+        );
+    }
+
+    #[test]
+    fn beams_round_trip_around_tuplets() {
+        use scores_core::Beam;
+        let triplet = Some(Tuplet {
+            actual: 3,
+            normal: 2,
+        });
+        let eighth = |step, beam, tuplet| {
+            let mut note = note_of(step, 4, NoteValue::Eighth);
+            note.beam = beam;
+            note.duration.tuplet = tuplet;
+            Event::Note(note)
+        };
+        let mut score = scale_score();
+        score.parts[0].measures[0].voices[0].events = vec![
+            // A beam around a rest, then a triplet in a beam.
+            eighth(Step::C, Some(Beam::Begin), None),
+            Event::Rest(Rest::new(Duration::new(NoteValue::Eighth))),
+            eighth(Step::E, Some(Beam::End), None),
+            eighth(Step::C, Some(Beam::Begin), None),
+            eighth(Step::D, Some(Beam::Continue), triplet),
+            eighth(Step::E, Some(Beam::Continue), triplet),
+            eighth(Step::F, Some(Beam::End), triplet),
+            Event::Rest(Rest::new(Duration::new(NoteValue::Eighth))),
+            // A beam in a triplet, and an unbeamed note in it.
+            eighth(Step::G, Some(Beam::Begin), triplet),
+            eighth(Step::A, Some(Beam::End), triplet),
+            eighth(Step::B, None, triplet),
+        ];
+        let bytes = write_quietly(&score);
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(text.matches("<beam>").count(), 3, "{text}");
+        let reread = read_quietly(&bytes);
+        assert_eq!(reread.parts[0].measures, score.parts[0].measures);
+    }
+
+    #[test]
+    fn grace_slashes_technical_marks_and_two_note_tremolos_round_trip() {
+        use scores_core::Technical;
+        let mut score = scale_score();
+        let mut grace = note_of(Step::B, 4, NoteValue::Eighth);
+        grace.grace = true;
+        grace.grace_slash = true;
+        let mut plain_grace = grace.clone();
+        plain_grace.grace_slash = false;
+        let events = &mut score.parts[0].measures[0].voices[0].events;
+        events.insert(0, Event::Note(grace));
+        events.insert(1, Event::Note(plain_grace));
+        if let Event::Note(note) = &mut events[2] {
+            note.technical = vec![
+                Technical::UpBow,
+                Technical::DownBow,
+                Technical::Harmonic,
+                Technical::OpenString,
+                Technical::Stopped,
+            ];
+            note.ornaments = vec![Ornament::TremoloPair(3)];
+        }
+        let reread = read_quietly(&write_quietly(&score));
+        assert_eq!(reread.parts[0].measures, score.parts[0].measures);
+
+        if let Event::Note(note) = &mut score.parts[0].measures[0].voices[0].events[2] {
+            note.technical = vec![Technical::Fingering(2)];
+        }
+        let mut losses = LossReport::new();
+        MeiFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("fingerings"), 1, "{losses}");
+    }
+
+    #[test]
+    fn pieces_round_trip_as_mdivs() {
+        let mut score = scale_score();
+        let mut piece = scale_score();
+        piece.title = None;
+        piece.composer = None;
+        piece.parts[0].measures[0].attributes.key_signature = Some(KeySignature {
+            fifths: -3,
+            mode: Mode::Minor,
+        });
+        score.pieces.push(piece.clone());
+        let bytes = write_quietly(&score);
+        assert_eq!(String::from_utf8_lossy(&bytes).matches("<mdiv>").count(), 2);
+        let reread = read_quietly(&bytes);
+        assert_eq!(reread.parts, score.parts);
+        assert_eq!(reread.pieces, vec![piece.clone()]);
+
+        piece.title = Some("II".into());
+        score.pieces = vec![piece];
+        let mut losses = LossReport::new();
+        MeiFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("titles of further pieces"), 1, "{losses}");
+    }
+
+    #[test]
+    fn directions_round_trip_and_placements_are_reported() {
+        use scores_core::{Direction, Placement};
+        let mut score = scale_score();
+        let direction = |position: f64, text: &str| Direction {
+            position,
+            text: text.into(),
+            placement: Placement::Above,
+            staff: 0,
+        };
+        score.parts[0].measures[0].directions =
+            vec![direction(0.0, "dolce"), direction(2.5, "poco rit.")];
+        let reread = read_quietly(&write_quietly(&score));
+        assert_eq!(reread.parts[0].measures, score.parts[0].measures);
+
+        score.parts[0].measures[0].directions[0].placement = Placement::Below;
+        let mut losses = LossReport::new();
+        MeiFormat.write_reporting(&score, &mut losses).unwrap();
+        assert_eq!(losses.get("direction placements"), 1, "{losses}");
+    }
+
+    #[test]
+    fn reads_hairpins_ending_in_later_measures_and_mid_measure_clefs() {
+        let layer = |clef: &str| {
+            format!(
+                r#"<staff n="1"><layer n="1">
+                  <note xml:id="a{clef}" pname="c" oct="4" dur="4"/>
+                  <note pname="d" oct="4" dur="4"/>
+                  {clef}
+                  <note pname="e" oct="4" dur="4"/>
+                  <note pname="f" oct="4" dur="4"/>
+                </layer></staff>"#
+            )
+        };
+        let doc = mei_doc(&format!(
+            r##"<measure n="1">{}
+                <hairpin staff="1" form="dim" startid="#a" tstamp2="1m+3"/>
+              </measure>
+              <measure n="2">{}</measure>"##,
+            layer(""),
+            layer(r#"<clef shape="F" line="4"/>"#),
+        ));
+        let score = read_quietly(&doc);
+        let measures = &score.parts[0].measures;
+        let wedge = |m: usize, e: usize| match &measures[m].voices[0].events[e] {
+            Event::Note(n) => n.wedge,
+            _ => None,
+        };
+        assert_eq!(wedge(0, 0), Some(Wedge::DiminuendoStart));
+        assert_eq!(wedge(1, 2), Some(Wedge::Stop));
+        assert_eq!(
+            measures[1].clef_changes,
+            vec![scores_core::ClefChange {
+                position: 2.0,
+                clef: Clef::Bass,
+                staff: 0,
+            }]
+        );
+        assert_eq!(measures[1].attributes, MeasureAttributes::default());
     }
 }

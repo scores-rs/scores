@@ -2,7 +2,8 @@ use guitarpro::model::legacy::chord::PitchClass;
 use guitarpro::model::legacy::key_signature::Duration as GpDuration;
 use guitarpro::{ChordAlteration, ChordExtension, ChordType, DirectionSign};
 use scores_core::{
-    ChordKind, ChordRoot, ChordSymbol, Duration, Dynamic, Navigation, NoteValue, Pitch, Tuplet,
+    ChordKind, ChordRoot, ChordSymbol, Duration, Dynamic, Event, Navigation, NoteValue, Pitch,
+    Tuplet,
 };
 
 /// Tuplet ratios (`enters`, `times`) Guitar Pro's format actually supports;
@@ -19,6 +20,57 @@ pub(crate) const SUPPORTED_TUPLETS: [(u8, u8); 10] = [
     (12, 8),
     (13, 8),
 ];
+
+/// The tuplets among a voice's events, one ratio per group: a run of
+/// events sharing a ratio (grace notes skipped), closed once it fills the
+/// span of `normal` notes of some plain value.
+pub(crate) fn tuplet_groups(events: &[Event]) -> Vec<Tuplet> {
+    let mut groups = Vec::new();
+    // The open group's ratio, length so far and shortest note value.
+    let mut open: Option<(Tuplet, f64, f64)> = None;
+    for event in events.iter().filter(|e| !is_grace_event(e)) {
+        let duration = event.duration();
+        let Some(tuplet) = duration.tuplet.filter(|t| t.actual != t.normal) else {
+            open = None;
+            continue;
+        };
+        let (length, shortest) = match &mut open {
+            Some((current, length, shortest)) if *current == tuplet => {
+                *length += duration.quarter_length();
+                *shortest = shortest.min(duration.base.quarter_length());
+                (*length, *shortest)
+            }
+            _ => {
+                groups.push(tuplet);
+                let started = (
+                    tuplet,
+                    duration.quarter_length(),
+                    duration.base.quarter_length(),
+                );
+                open = Some(started);
+                (started.1, started.2)
+            }
+        };
+        // Full once it spans `normal` notes of a plain value, no shorter
+        // than its own notes' (a 2:3 duplet's first eighth alone spans
+        // three 16ths).
+        let unit = length / f64::from(tuplet.normal.max(1));
+        let exponent = unit.log2();
+        if (exponent - exponent.round()).abs() < 1e-9 && unit >= shortest - 1e-9 {
+            open = None;
+        }
+    }
+    groups
+}
+
+/// A grace note, or a chord of them.
+pub(crate) fn is_grace_event(event: &Event) -> bool {
+    match event {
+        Event::Note(n) => n.grace,
+        Event::Chord(notes) => notes.first().is_some_and(|n| n.grace),
+        Event::Rest(_) => false,
+    }
+}
 
 pub(crate) fn gp_duration_to_model(d: &GpDuration) -> Duration {
     let base = match d.value {
@@ -74,13 +126,15 @@ pub(crate) fn ending_bitmask_from_numbers(numbers: &[u8]) -> u8 {
 
 pub(crate) fn model_duration_to_gp(d: &Duration) -> GpDuration {
     let value = match d.base {
-        NoteValue::Whole => 1,
+        NoteValue::Maxima | NoteValue::Long | NoteValue::Breve | NoteValue::Whole => 1,
         NoteValue::Half => 2,
         NoteValue::Quarter => 4,
         NoteValue::Eighth => 8,
         NoteValue::Sixteenth => 16,
         NoteValue::ThirtySecond => 32,
-        NoteValue::SixtyFourth => 64,
+        NoteValue::SixtyFourth
+        | NoteValue::OneHundredTwentyEighth
+        | NoteValue::TwoHundredFiftySixth => 64,
     };
     let (tuplet_enters, tuplet_times) = match d.tuplet {
         Some(Tuplet { actual, normal }) if SUPPORTED_TUPLETS.contains(&(actual, normal)) => {
