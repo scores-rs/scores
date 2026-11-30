@@ -371,6 +371,7 @@ fn build_track(
         instrument: InstrumentId(index as u8),
         staves: vec![StaffId(index as u8)],
         measures,
+        gp_diagrams: Vec::new(),
     }
 }
 
@@ -731,7 +732,7 @@ fn event_to_beat(event: &Event, transposition: Transposition) -> OptBeat {
         slur: event_notes(event)
             .first()
             .and_then(|note| slur_to_optimized(note.slur)),
-        lyric: None,
+        lyrics: Vec::new(),
         beam_group: None,
         tuplet: None,
         beams: Vec::new(),

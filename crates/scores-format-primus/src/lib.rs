@@ -954,10 +954,8 @@ mod tests {
         let bytes = PrimusFormat.write_reporting(&score, &mut losses).unwrap();
         assert!(losses.is_empty(), "{losses}");
         let back = PrimusFormat.read(&bytes).unwrap();
-        for (event, &(text, syllabic, label1, label2)) in back.parts[0].measures[0].voices[0]
-            .events
-            .iter()
-            .zip(&data)
+        for (event, &(text, syllabic, label1, label2)) in
+            back.parts[0].measures[0].voices[0].events.iter().zip(&data)
         {
             let Event::Note(n) = event else {
                 panic!("expected a note");
