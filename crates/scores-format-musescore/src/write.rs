@@ -36,7 +36,24 @@ const TICK_RESOLUTION: u16 = 960;
 const MSCX_PATH: &str = "score.mscx";
 
 pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
-    let score = scores_core::single_staff_parts(score, losses);
+    // Track which original parts are multi-staff before splitting.
+    let staff_groups = multi_staff_groups(score);
+
+    for part in score.parts.iter().filter(|p| p.is_multi_staff()) {
+        let cross = part
+            .measures
+            .iter()
+            .flat_map(|m| &m.voices)
+            .flat_map(|v| &v.events)
+            .flat_map(Event::notes)
+            .filter(|n| n.staff.is_some())
+            .count();
+        if cross > 0 {
+            losses.note_n("cross-staff notes", cross);
+        }
+    }
+
+    let score = score.with_single_staff_parts();
     let score: &Score = &score;
     if score.parts.is_empty() {
         return Err(ScoresError::Unsupported(
@@ -73,6 +90,7 @@ pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
     );
     let loaded = build_loaded_score(score, losses);
     let mscx = guitarpro::convert::mscz::loaded_score_to_mscx(&loaded);
+    let raw_xml = merge_grand_staff_parts(mscx.raw_xml, &staff_groups);
 
     let container_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<container>\n  <rootfiles>\n    <rootfile full-path=\"{MSCX_PATH}\"/>\n  </rootfiles>\n</container>\n"
@@ -86,11 +104,17 @@ pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
             },
             MsczEntry {
                 path: MSCX_PATH.to_string(),
-                data: mscx.raw_xml.clone().into_bytes(),
+                data: raw_xml.clone().into_bytes(),
             },
         ],
     };
-    let file = MsczFile { archive, mscx };
+    let file = MsczFile {
+        archive,
+        mscx: guitarpro::model::mscz::Mscx {
+            raw_xml,
+            ..mscx
+        },
+    };
 
     guitarpro::write_mscz(&file)
         .map_err(|e| ScoresError::Write(format!("failed to serialize MuseScore file: {e}")))
@@ -184,8 +208,15 @@ fn build_loaded_score(score: &Score, losses: &mut LossReport) -> LoadedScore {
         .map(|(index, part)| build_track(score, part, index, measure_count, losses))
         .collect();
 
+    let mut time_sig = TimeSignature::default();
     let mut timeline: Vec<MeasureDef> = (0..measure_count)
-        .map(|index| build_measure_def(score, index))
+        .map(|index| {
+            let def = build_measure_def(score, index, time_sig);
+            if let Some(ts) = def.time_signature {
+                time_sig = TimeSignature::new(ts.numerator, ts.denominator);
+            }
+            def
+        })
         .collect();
     add_endings(score, &mut timeline);
 
@@ -382,7 +413,7 @@ fn shared_measure(score: &Score, index: usize) -> Option<&Measure> {
     score.parts.iter().find_map(|p| p.measures.get(index))
 }
 
-fn build_measure_def(score: &Score, index: usize) -> MeasureDef {
+fn build_measure_def(score: &Score, index: usize, running_time: TimeSignature) -> MeasureDef {
     let shared = shared_measure(score, index);
     let attrs = shared.map(|m| &m.attributes);
     let barline = shared.map(|m| &m.barline);
@@ -412,9 +443,9 @@ fn build_measure_def(score: &Score, index: usize) -> MeasureDef {
     }
 
     let time_signature = attrs.and_then(|a| a.time_signature);
-    let beats = time_signature.unwrap_or_default().beats;
-    let beat_type = time_signature.unwrap_or_default().beat_type;
-    let duration_ticks = (beats as u32) * (TICK_RESOLUTION as u32 * 4 / beat_type.max(1) as u32);
+    let effective = time_signature.unwrap_or(running_time);
+    let duration_ticks =
+        (effective.beats as u32) * (TICK_RESOLUTION as u32 * 4 / effective.beat_type.max(1) as u32);
 
     MeasureDef {
         index: idx,
@@ -805,4 +836,109 @@ fn is_drum_part(part: &Part) -> bool {
         .iter()
         .find_map(|m| m.attributes.clef)
         .is_some_and(|clef| clef == Clef::Percussion)
+}
+
+// ---------------------------------------------------------------------------
+// Grand-staff merging
+// ---------------------------------------------------------------------------
+
+/// A group of tracks that belong to one original multi-staff part.
+struct StaffGroup {
+    /// Track index (0-based) of the first staff in the split score.
+    first_track: usize,
+    /// Number of staves in the original part (>= 2).
+    count: u8,
+}
+
+/// Compute which tracks in the split score came from multi-staff parts.
+fn multi_staff_groups(score: &Score) -> Vec<StaffGroup> {
+    let mut groups = Vec::new();
+    let mut track = 0usize;
+    for part in &score.parts {
+        let n = part.staff_count();
+        if n > 1 {
+            groups.push(StaffGroup {
+                first_track: track,
+                count: n,
+            });
+        }
+        track += n as usize;
+    }
+    groups
+}
+
+/// Merge the `<Part>` elements in the MSCX XML for multi-staff instruments.
+///
+/// For each group, the second (and later) Part's `<Staff>` element is moved
+/// into the first Part, and the extra `<Part>` element is removed entirely.
+/// The master `<Staff>` elements (measure content) are left untouched — they
+/// are already separate per staff.
+fn merge_grand_staff_parts(mut xml: String, groups: &[StaffGroup]) -> String {
+    if groups.is_empty() {
+        return xml;
+    }
+
+    // Process groups in reverse so earlier byte offsets stay valid.
+    for group in groups.iter().rev() {
+        let primary_id = group.first_track + 1; // 1-based
+        // Forward order so staves appear as 1, 2, 3 (each inserted before
+        // <trackName>, pushing the previous ones up).
+        for extra in 1..group.count as usize {
+            let extra_id = primary_id + extra;
+
+            // --- extract the <Staff> element from the extra Part ---
+            let extra_part_open = format!("    <Part id=\"{extra_id}\">");
+            let extra_part_close = "      </Part>";
+            let Some(part_start) = xml.find(&extra_part_open) else {
+                continue;
+            };
+            let Some(part_end_rel) = xml[part_start..].find(extra_part_close) else {
+                continue;
+            };
+            let part_end = part_start + part_end_rel + extra_part_close.len();
+            let part_end = if xml.as_bytes().get(part_end) == Some(&b'\n') {
+                part_end + 1
+            } else {
+                part_end
+            };
+
+            let part_block = &xml[part_start..part_end];
+            let staff_open = format!("      <Staff id=\"{extra_id}\">");
+            let staff_close = "        </Staff>";
+            let Some(staff_xml) = part_block.find(&staff_open).and_then(|s| {
+                part_block[s..]
+                    .find(staff_close)
+                    .map(|e| part_block[s..s + e + staff_close.len()].to_string())
+            }) else {
+                continue;
+            };
+
+            // Find the insertion point in the primary Part before removing
+            // the extra one, so the Part is only removed when its Staff
+            // can actually be relocated.
+            let primary_part_open = format!("    <Part id=\"{primary_id}\">");
+            let Some(primary_start) = xml.find(&primary_part_open) else {
+                continue;
+            };
+            let track_name_tag = "      <trackName>";
+            let Some(tn_rel) = xml[primary_start..].find(track_name_tag) else {
+                continue;
+            };
+            let insert_pos = primary_start + tn_rel;
+
+            // Remove the extra Part, then insert its Staff into the primary.
+            xml.replace_range(part_start..part_end, "");
+            // Adjust insert_pos: the removal shifted everything after
+            // part_start back by the removed length.
+            let removed_len = part_end - part_start;
+            let insert_pos = if insert_pos > part_start {
+                insert_pos - removed_len
+            } else {
+                insert_pos
+            };
+            xml.insert_str(insert_pos, &format!("{staff_xml}\n"));
+        }
+    }
+
+    xml
 }

@@ -223,7 +223,8 @@ impl Part {
                     .filter(|v| on_staff(v.staff))
                     .cloned()
                     .collect();
-                for voice in &mut voices {
+                for (i, voice) in voices.iter_mut().enumerate() {
+                    voice.number = i as u8 + 1;
                     voice.staff = 0;
                     for note in voice.events.iter_mut().flat_map(Event::notes_mut) {
                         note.staff = None;
