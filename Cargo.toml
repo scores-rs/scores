@@ -30,7 +30,7 @@ forte-scores = { git = "https://github.com/scores-rs/forte-scores.git" }
 guitarpro = { git = "https://codeberg.org/SimonIT/scorelib.git", branch = "feat/staff-texts-and-lyricist" }
 mei-scores = { git = "https://github.com/scores-rs/mei-scores.git" }
 midly = "0.5"
-primus-scores = { git = "https://github.com/SimonIT/primus-scores.git" }
+primus-scores = { git = "https://github.com/scores-rs/primus-scores.git" }
 scores-core = { path = "crates/scores-core" }
 scores-format-abc = { path = "crates/scores-format-abc" }
 scores-format-chordpro = { path = "crates/scores-format-chordpro" }
