@@ -9,7 +9,7 @@ use crate::convert::{
     slur_to_optimized, transposition_to_optimized, wedge_to_optimized,
 };
 use guitarpro::model::optimized::LoadedScore;
-use guitarpro::model::optimized::beat::{Beat as OptBeat, GraceNote, Voice as OptVoice};
+use guitarpro::model::optimized::beat::{Beat as OptBeat, GraceNote, StaffText, Voice as OptVoice};
 use guitarpro::model::optimized::effect::{BeatEvent, HairpinEvent, HairpinKind};
 use guitarpro::model::optimized::global::{
     Instrument, InstrumentId, InstrumentKind, SCORE_FORMAT_VERSION, Score as OptScore, StaffId,
@@ -27,8 +27,8 @@ use guitarpro::model::optimized::track::{MeasureData, StaffDef, StaffDisplay, Tr
 use guitarpro::{MsczArchive, MsczEntry, MsczFile};
 use scores_core::{BarlineType, CreditKind, Feature, NoteValue, is_classic_clef, report_unwritten};
 use scores_core::{
-    Clef, Duration, Event, KeySignature, LossReport, Measure, Note, Ornament, Part, Rest, Result,
-    Score, ScoresError, Tie, TimeSignature, Transposition, Tuplet, Wedge,
+    Clef, Direction, Duration, Event, KeySignature, LossReport, Measure, Note, Ornament, Part,
+    Placement, Rest, Result, Score, ScoresError, Tie, TimeSignature, Transposition, Tuplet, Wedge,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -74,10 +74,12 @@ pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
             | Feature::Cue
             | Feature::SlurStyle
             | Feature::ClefChange => false,
-            Feature::Credit(CreditKind::Copyright) | Feature::ShortName => true,
-            Feature::Lyric | Feature::Credit(_) | Feature::Direction | Feature::RehearsalMark => {
-                false
-            }
+            Feature::Credit(CreditKind::Copyright)
+            | Feature::Credit(CreditKind::Lyricist)
+            | Feature::ShortName => true,
+            Feature::Direction => true,
+            Feature::Lyric | Feature::Credit(_) | Feature::RehearsalMark => false,
+            Feature::Technical(scores_core::TechnicalKind::Bowing) => true,
             Feature::Technical(_)
             | Feature::Arpeggio
             | Feature::Spanner(_)
@@ -110,10 +112,7 @@ pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
     };
     let file = MsczFile {
         archive,
-        mscx: guitarpro::model::mscz::Mscx {
-            raw_xml,
-            ..mscx
-        },
+        mscx: guitarpro::model::mscz::Mscx { raw_xml, ..mscx },
     };
 
     guitarpro::write_mscz(&file)
@@ -240,6 +239,7 @@ fn build_loaded_score(score: &Score, losses: &mut LossReport) -> LoadedScore {
         artist: None,
         album: None,
         composer: score.composer.clone(),
+        lyricist: score.credits.lyricist.clone(),
         year: None,
         copyright: score.credits.copyright.clone(),
         identification: None,
@@ -367,6 +367,7 @@ fn build_track(
                 losses.note("extra voices");
             }
         }
+        attach_directions(&measure.directions, &mut voices, losses);
         // The timeline has the shared barline; a part's own replaces it.
         let shared = shared_measure(score, measure_index).map(|m| m.barline.kind);
         let barline_right = (shared != Some(measure.barline.kind)).then(|| OptBarline {
@@ -666,6 +667,43 @@ fn add_segment_marks(
     losses.note_n("several hairpins on one note (one kept)", wedges.count());
 }
 
+/// Attach the measure's text directions to the first voice's beats at the
+/// matching tick positions.
+fn attach_directions(
+    directions: &[Direction],
+    voices: &mut HashMap<u8, OptVoice>,
+    losses: &mut LossReport,
+) {
+    if directions.is_empty() {
+        return;
+    }
+    let Some(voice) = voices.get_mut(&0) else {
+        losses.note_n("text directions", directions.len());
+        return;
+    };
+    if voice.beats.is_empty() {
+        losses.note_n("text directions", directions.len());
+        return;
+    }
+    let mut beat_starts: Vec<u32> = Vec::with_capacity(voice.beats.len());
+    let mut tick = 0u32;
+    for beat in voice.beats.iter() {
+        beat_starts.push(tick);
+        tick += beat.duration.ticks(TICK_RESOLUTION as u32);
+    }
+    for dir in directions {
+        let target = (dir.position * f64::from(TICK_RESOLUTION)).round() as u32;
+        let beat_idx = beat_starts
+            .iter()
+            .rposition(|&start| start <= target)
+            .unwrap_or(0);
+        voice.beats[beat_idx].staff_texts.push(StaffText {
+            text: dir.text.clone(),
+            below: dir.placement == Placement::Below,
+        });
+    }
+}
+
 /// What the MSCX writer drops or approximates of a note's own marks:
 /// wavy lines (it has no trill line), delayed turns (written as turns), a
 /// grace note's fermata (a fermata belongs to a beat's segment), and
@@ -785,6 +823,7 @@ fn event_to_beat(event: &Event, transposition: Transposition) -> OptBeat {
         gp_mix_table: None,
         gp_tremolo_bar: None,
         gp_chord: None,
+        staff_texts: Vec::new(),
     }
 }
 
@@ -806,6 +845,15 @@ fn note_to_optimized(note: &Note, transposition: Transposition) -> OptNote {
             .iter()
             .map(articulation_to_optimized)
             .chain(note.fermata.then_some(OptArticulation::Fermata))
+            .chain(note.technical.iter().filter_map(|t| match t {
+                scores_core::Technical::UpBow => {
+                    Some(OptArticulation::Other("articUpBowAbove".into()))
+                }
+                scores_core::Technical::DownBow => {
+                    Some(OptArticulation::Other("articDownBowAbove".into()))
+                }
+                _ => None,
+            }))
             .collect(),
         left_finger: None,
         right_finger: None,

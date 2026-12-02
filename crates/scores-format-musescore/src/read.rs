@@ -519,11 +519,21 @@ fn note_to_model(
     out.notehead = notehead_to_model(note.notehead);
     out.tab = tab;
     out.fermata = note.articulations.contains(&OptArticulation::Fermata);
-    out.articulations = note
-        .articulations
-        .iter()
-        .filter_map(articulation_to_model)
-        .collect();
+    for art in &note.articulations {
+        match art {
+            OptArticulation::Other(s) if s == "articUpBowAbove" => {
+                out.technical.push(scores_core::Technical::UpBow);
+            }
+            OptArticulation::Other(s) if s == "articDownBowAbove" => {
+                out.technical.push(scores_core::Technical::DownBow);
+            }
+            other => {
+                if let Some(a) = articulation_to_model(other) {
+                    out.articulations.push(a);
+                }
+            }
+        }
+    }
     out.ornaments = note.ornaments.iter().map(ornament_to_model).collect();
     Some(out)
 }

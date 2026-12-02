@@ -18,8 +18,8 @@
 //!   and clefs on it). A note moved to another staff (`<staffMove>`) stays
 //!   on its voice's. MuseScore's writer has one staff per part, so a
 //!   multi-staff part is written as one part per staff.
-//! - Credits: subtitle, lyricist, arranger and copyright are read; only
-//!   the copyright is written (`guitarpro`'s writer has no other tags).
+//! - Credits: subtitle, lyricist, arranger and copyright are read;
+//!   copyright and lyricist are written.
 //! - Short instrument names (`<shortName>`).
 //! - Stringed instruments: the strings' tuning (`<StringData>`, lowest
 //!   first) <-> [`Part::tuning`](scores_core::Part::tuning), each note's
@@ -56,7 +56,9 @@
 //!   model stores these per note, MuseScore per chord: a chord's marks are
 //!   merged on write and put on its first note on read. Delayed turns are
 //!   written as plain turns (MuseScore has no delayed turn); wavy-line trills
-//!   (a `Trill` spanner) aren't supported.
+//!   (a `Trill` spanner) aren't supported. Up-bow and down-bow technical
+//!   marks are written as `articUpBowAbove`/`articDownBowAbove` articulation
+//!   symbols and mapped back to [`Technical`](scores_core::Technical) on read.
 //! - Grace notes (`<acciaccatura/>` with a slash, `<appoggiatura/>`,
 //!   `<grace4/>`... without; written as `<acciaccatura/>` or
 //!   `<appoggiatura/>`).
@@ -122,10 +124,10 @@ impl Format for MuseScoreFormat {
 mod tests {
     use super::*;
     use scores_core::{
-        Articulation, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Duration, Dynamic,
-        Ending, Event, Instrument, KeySignature, Measure, MeasureAttributes, Mode, Navigation,
-        Note, NoteValue, Notehead, Ornament, Part, Pitch, Rest, Score, Slur, Step, Tempo, Tie,
-        TimeSignature, Transposition, Voice, Wedge,
+        Articulation, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Direction, Duration,
+        Dynamic, Ending, Event, Instrument, KeySignature, Measure, MeasureAttributes, Mode,
+        Navigation, Note, NoteValue, Notehead, Ornament, Part, Pitch, Rest, Score, Slur, Step,
+        Technical, Tempo, Tie, TimeSignature, Transposition, Voice, Wedge,
     };
 
     fn scale_score() -> Score {
@@ -389,6 +391,14 @@ mod tests {
         match &score.parts[0].measures[measure].voices[0].events[index] {
             Event::Note(note) => note,
             Event::Chord(notes) => &notes[0],
+            Event::Rest(_) => panic!("expected a note"),
+        }
+    }
+
+    fn note_at_mut(score: &mut Score, measure: usize, index: usize) -> &mut Note {
+        match &mut score.parts[0].measures[measure].voices[0].events[index] {
+            Event::Note(note) => note,
+            Event::Chord(notes) => &mut notes[0],
             Event::Rest(_) => panic!("expected a note"),
         }
     }
@@ -1328,7 +1338,7 @@ mod tests {
         score.parts[0].capo = 2;
         let (_, losses) = reported_write(&score);
         assert_eq!(losses.get("subtitles"), 1, "{losses}");
-        assert_eq!(losses.get("lyricists"), 1, "{losses}");
+        assert_eq!(losses.get("lyricists"), 0, "{losses}");
         assert_eq!(losses.get("capos"), 1, "{losses}");
     }
 
@@ -1445,5 +1455,49 @@ mod tests {
         let voices = &guitar.measures[0].voices;
         assert_eq!(voices.len(), 1);
         assert_eq!(voices[0].events.len(), 1);
+    }
+
+    #[test]
+    fn lyricist_round_trips() {
+        let mut score = scale_score();
+        score.credits.lyricist = Some("A. Poet".to_string());
+        let reread = round_trip(&score);
+        assert_eq!(reread.credits.lyricist, Some("A. Poet".to_string()));
+    }
+
+    #[test]
+    fn bowing_marks_round_trip() {
+        let mut score = scale_score();
+        note_at_mut(&mut score, 0, 0)
+            .technical
+            .push(Technical::UpBow);
+        note_at_mut(&mut score, 0, 1)
+            .technical
+            .push(Technical::DownBow);
+        let reread = round_trip(&score);
+        assert_eq!(note_at(&reread, 0, 0).technical, vec![Technical::UpBow]);
+        assert_eq!(note_at(&reread, 0, 1).technical, vec![Technical::DownBow]);
+        assert!(
+            !note_at(&reread, 0, 0)
+                .articulations
+                .iter()
+                .any(|a| matches!(a, Articulation::Other(_))),
+            "bowing should be in technical, not articulations"
+        );
+    }
+
+    #[test]
+    fn directions_are_written_without_loss() {
+        let mut score = scale_score();
+        score.parts[0].measures[0].directions.push(Direction {
+            position: 0.0,
+            text: "dolce".to_string(),
+            placement: scores_core::Placement::Above,
+            staff: 0,
+        });
+        let (bytes, losses) = reported_write(&score);
+        assert_eq!(losses.get("text directions"), 0, "{losses}");
+        let mscx = compact_mscx(&bytes);
+        assert!(mscx.contains("dolce"), "StaffText should appear in MSCX");
     }
 }
