@@ -764,8 +764,27 @@ impl VoiceWriter {
             }
             Event::Rest(rest) => {
                 push_chord_symbol(rest.chord_symbol.as_ref(), symbols);
+                let unresolved = |name: &str| Decoration::Unresolved(name.to_string());
                 if rest.fermata {
                     symbols.push(MusicSymbol::Decoration(Decoration::Fermata));
+                }
+                if let Some(dynamic) = &rest.dynamic {
+                    match crate::dynamic_name(dynamic) {
+                        Some(name) => {
+                            symbols.push(MusicSymbol::Decoration(unresolved(name)));
+                        }
+                        None => self.losses.note("dynamics without an ABC decoration"),
+                    }
+                }
+                if let Some(wedge) = rest.wedge {
+                    let name = match wedge {
+                        Wedge::CrescendoStart => "<(",
+                        Wedge::DiminuendoStart => ">(",
+                        Wedge::Stop if self.open_wedge == Some(Wedge::DiminuendoStart) => ">)",
+                        Wedge::Stop => "<)",
+                    };
+                    self.open_wedge = (wedge != Wedge::Stop).then_some(wedge);
+                    symbols.push(MusicSymbol::Decoration(unresolved(name)));
                 }
                 let length = length_for(&rest.duration);
                 symbols.push(MusicSymbol::Rest(AbcRest::Note(length)));

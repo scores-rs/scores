@@ -80,6 +80,7 @@ pub fn write(score: &Score, losses: &mut LossReport) -> Result<Vec<u8>> {
             Feature::Direction => true,
             Feature::Lyric | Feature::Credit(_) | Feature::RehearsalMark => false,
             Feature::Technical(scores_core::TechnicalKind::Bowing) => true,
+            Feature::Spanner(scores_core::SpannerType::Glissando) => true,
             Feature::Technical(_)
             | Feature::Arpeggio
             | Feature::Spanner(_)
@@ -653,14 +654,28 @@ fn add_segment_marks(
         }
     }
     let notes = event_notes(event);
-    for dynamic in notes.iter().filter_map(|n| n.dynamic.as_ref()) {
+    // Dynamics: from notes, or from a rest's own dynamic field.
+    let rest_dynamic = match event {
+        Event::Rest(rest) => rest.dynamic.as_ref(),
+        _ => None,
+    };
+    for dynamic in notes
+        .iter()
+        .filter_map(|n| n.dynamic.as_ref())
+        .chain(rest_dynamic)
+    {
         if beat.dynamic.is_none() {
             beat.dynamic = Some(dynamic_to_optimized(dynamic));
         } else {
             losses.note("several dynamics on one beat (first kept)");
         }
     }
-    let mut wedges = notes.iter().filter_map(|n| n.wedge);
+    // Wedges: from notes, or from a rest's own wedge field.
+    let rest_wedge = match event {
+        Event::Rest(rest) => rest.wedge,
+        _ => None,
+    };
+    let mut wedges = notes.iter().filter_map(|n| n.wedge).chain(rest_wedge);
     if let Some(wedge) = wedges.next() {
         beat.events.extend(hairpins.event(voice, wedge, losses));
     }
@@ -828,6 +843,19 @@ fn event_to_beat(event: &Event, transposition: Transposition) -> OptBeat {
 }
 
 fn note_to_optimized(note: &Note, transposition: Transposition) -> OptNote {
+    use guitarpro::model::optimized::note::{Technique, TechniqueKind, TechniqueParams};
+    let techniques: Vec<Technique> = note
+        .spanners
+        .iter()
+        .filter(|s| s.edge == scores_core::SpanEdge::Start)
+        .filter_map(|s| match &s.kind {
+            scores_core::SpannerKind::Glissando { wavy } => Some(Technique {
+                kind: TechniqueKind::Glissando,
+                params: TechniqueParams::Glissando { chromatic: !wavy },
+            }),
+            _ => None,
+        })
+        .collect();
     OptNote {
         pitch: Some(pitch_to_optimized(transposition.sounding(note.pitch))),
         string: note.tab.map(|tab| tab.string),
@@ -838,7 +866,7 @@ fn note_to_optimized(note: &Note, transposition: Transposition) -> OptNote {
             Tie::StartStop => Some(TieType::Continue),
             Tie::None => None,
         },
-        techniques: Vec::new(),
+        techniques,
         ornaments: note.ornaments.iter().map(ornament_to_optimized).collect(),
         articulations: note
             .articulations

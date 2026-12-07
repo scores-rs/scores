@@ -810,6 +810,8 @@ impl ReadState {
                             duration,
                             fermata,
                             chord_symbol: self.pending_chord_symbol.take(),
+                            dynamic: None,
+                            wedge: None,
                         });
                         self.push_event(event, id);
                     }

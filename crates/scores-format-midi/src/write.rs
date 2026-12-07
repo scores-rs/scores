@@ -602,11 +602,23 @@ fn event_notes(event: &Event) -> &[Note] {
 }
 
 fn event_dynamic(event: &Event) -> Option<&Dynamic> {
-    event_notes(event).iter().find_map(|n| n.dynamic.as_ref())
+    event_notes(event)
+        .iter()
+        .find_map(|n| n.dynamic.as_ref())
+        .or(match event {
+            Event::Rest(rest) => rest.dynamic.as_ref(),
+            _ => None,
+        })
 }
 
 fn event_wedge(event: &Event) -> Option<Wedge> {
-    event_notes(event).iter().find_map(|n| n.wedge)
+    event_notes(event)
+        .iter()
+        .find_map(|n| n.wedge)
+        .or(match event {
+            Event::Rest(rest) => rest.wedge,
+            _ => None,
+        })
 }
 
 /// Articulations of an event (for a chord, of all its notes).

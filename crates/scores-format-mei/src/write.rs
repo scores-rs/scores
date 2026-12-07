@@ -550,6 +550,18 @@ impl LayerWriter<'_> {
                 if let Some(symbol) = &rest.chord_symbol {
                     out.push(harm(symbol));
                 }
+                if let Some(dynamic) = &rest.dynamic {
+                    out.push(LayerElement::Control(ControlElement::Dynam(Dynam {
+                        control: att::ControlEvent::default(),
+                        text: dynamic_to_text(dynamic),
+                    })));
+                }
+                if let Some(wedge) = rest.wedge {
+                    out.push(LayerElement::Control(ControlElement::Hairpin(Hairpin {
+                        form: Some(wedge_to_form(wedge)),
+                        ..Hairpin::default()
+                    })));
+                }
                 out.push(LayerElement::Rest(self::rest(rest)));
             }
             Event::Chord(notes) => {

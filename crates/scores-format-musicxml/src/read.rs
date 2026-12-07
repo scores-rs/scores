@@ -285,13 +285,24 @@ impl MeasureReadState {
         if let Some(n) = event.notes_mut().first_mut() {
             n.spanners.append(&mut self.pending_spanners);
         }
-        if let Event::Note(n) = &mut event {
-            if n.dynamic.is_none() {
-                n.dynamic = self.pending_dynamic.take();
+        match &mut event {
+            Event::Note(n) => {
+                if n.dynamic.is_none() {
+                    n.dynamic = self.pending_dynamic.take();
+                }
+                if n.wedge.is_none() {
+                    n.wedge = self.pending_wedge.take();
+                }
             }
-            if n.wedge.is_none() {
-                n.wedge = self.pending_wedge.take();
+            Event::Rest(r) => {
+                if r.dynamic.is_none() {
+                    r.dynamic = self.pending_dynamic.take();
+                }
+                if r.wedge.is_none() {
+                    r.wedge = self.pending_wedge.take();
+                }
             }
+            _ => {}
         }
         // A chord symbol sits over a real (non-grace) note or rest; chord
         // notes after the first can't carry one in the model.
@@ -335,15 +346,19 @@ impl MeasureReadState {
             && let Some(voice) = self.last_voice
             && let Some(last) = self.voices.get_mut(&voice).and_then(|s| s.last_mut())
         {
-            let note = match last {
-                Event::Note(n) => Some(n),
-                Event::Chord(notes) => notes.first_mut(),
-                Event::Rest(_) => None,
-            };
-            if let Some(note) = note
-                && note.wedge.is_none()
-            {
-                note.wedge = self.pending_wedge.take();
+            match last {
+                Event::Note(n) if n.wedge.is_none() => {
+                    n.wedge = self.pending_wedge.take();
+                }
+                Event::Chord(notes) if notes.first().is_some_and(|n| n.wedge.is_none()) => {
+                    if let Some(n) = notes.first_mut() {
+                        n.wedge = self.pending_wedge.take();
+                    }
+                }
+                Event::Rest(r) if r.wedge.is_none() => {
+                    r.wedge = self.pending_wedge.take();
+                }
+                _ => {}
             }
         }
         // Markings after the measure's last note have nothing to attach to.

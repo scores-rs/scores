@@ -896,6 +896,10 @@ pub struct Rest {
     pub cue: bool,
     /// A chord symbol written above this rest (common in lead sheets).
     pub chord_symbol: Option<ChordSymbol>,
+    /// A dynamic marking (mf, f, sfz, ...) beginning at this rest.
+    pub dynamic: Option<Dynamic>,
+    /// A crescendo/diminuendo hairpin starting or stopping at this rest.
+    pub wedge: Option<Wedge>,
 }
 
 impl Rest {
@@ -905,6 +909,8 @@ impl Rest {
             fermata: false,
             cue: false,
             chord_symbol: None,
+            dynamic: None,
+            wedge: None,
         }
     }
 }

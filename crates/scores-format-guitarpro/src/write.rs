@@ -616,7 +616,13 @@ fn build_beats(
             Event::Rest(_) => Vec::new(),
         };
         // A dynamic on a grace note still sets the level for what follows.
-        let dynamic = notes.iter().find_map(|n| n.dynamic.as_ref());
+        let dynamic = notes
+            .iter()
+            .find_map(|n| n.dynamic.as_ref())
+            .or(match event {
+                Event::Rest(rest) => rest.dynamic.as_ref(),
+                _ => None,
+            });
         if let Some(dynamic) = dynamic {
             note_dynamic_losses(dynamic, carry.velocity, losses);
         }
@@ -640,6 +646,12 @@ fn build_beats(
         if let Event::Rest(rest) = event {
             if rest.fermata {
                 losses.note("fermatas");
+            }
+            if matches!(
+                rest.wedge,
+                Some(Wedge::CrescendoStart | Wedge::DiminuendoStart)
+            ) {
+                losses.note("hairpins");
             }
             losses.note_n("grace notes before a rest", pending_grace.len());
             pending_grace.clear();

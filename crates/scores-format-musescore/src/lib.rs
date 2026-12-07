@@ -1270,11 +1270,11 @@ mod tests {
         assert_eq!(losses.get("lyrics"), 2, "{losses}");
         assert_eq!(losses.get("text directions"), 1, "{losses}");
         assert_eq!(losses.get("noteheads"), 1, "{losses}");
-        assert_eq!(losses.get("dynamics on rests"), 1, "{losses}");
+        assert_eq!(losses.get("dynamics on rests"), 0, "{losses}");
 
-        // A hairpin ending on a rest.
+        // A hairpin ending on a rest is now read.
         let losses = reported_read(&mscz_from_mscx(MUSESCORE_FIXTURE));
-        assert_eq!(losses.get("hairpins on rests"), 1, "{losses}");
+        assert_eq!(losses.get("hairpins on rests"), 0, "{losses}");
     }
 
     #[test]

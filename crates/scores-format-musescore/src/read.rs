@@ -219,6 +219,7 @@ pub fn read(data: &[u8], losses: &mut LossReport) -> Result<Score> {
             });
         }
 
+        pair_glissando_stops(&mut measures);
         parts.push(Part {
             capo: 0,
             tuning,
@@ -340,7 +341,7 @@ fn note_unread_elements(mscx: &guitarpro::Mscx, losses: &mut LossReport) {
         credits,
     );
 
-    const ELEMENTS: [(&str, &str); 13] = [
+    const ELEMENTS: [(&str, &str); 12] = [
         ("staffMove", "cross-staff notes"),
         ("Tuplet", "tuplets"),
         ("Lyrics", "lyrics"),
@@ -352,7 +353,6 @@ fn note_unread_elements(mscx: &guitarpro::Mscx, losses: &mut LossReport) {
         ("Fingering", "fingerings"),
         ("Ottava", "ottava lines"),
         ("Pedal", "pedal marks"),
-        ("Glissando", "glissandos"),
         ("Arpeggio", "arpeggios"),
     ];
     for (element, feature) in ELEMENTS {
@@ -535,6 +535,15 @@ fn note_to_model(
         }
     }
     out.ornaments = note.ornaments.iter().map(ornament_to_model).collect();
+    for tech in &note.techniques {
+        use guitarpro::model::optimized::note::{TechniqueKind, TechniqueParams};
+        if tech.kind == TechniqueKind::Glissando {
+            let wavy = matches!(tech.params, TechniqueParams::Glissando { chromatic: false });
+            out.spanners.push(scores_core::Spanner::start(
+                scores_core::SpannerKind::Glissando { wavy },
+            ));
+        }
+    }
     Some(out)
 }
 
@@ -562,18 +571,10 @@ fn beat_to_event(beat: &OptBeat, transposition: Transposition, losses: &mut Loss
         .find(|&kind| kind != HairpinKind::Stop)
         .or_else(|| hairpins().next())
         .map(wedge_to_model);
-    if notes.is_empty() {
-        // A rest has no note to carry these.
-        if beat.dynamic.is_some() {
-            losses.note("dynamics on rests");
-        }
-        losses.note_n("hairpins on rests", hairpins().count());
-    } else {
-        losses.note_n(
-            "several hairpins on one note (one kept)",
-            hairpins().count().saturating_sub(1),
-        );
-    }
+    losses.note_n(
+        "several hairpins on one note (one kept)",
+        hairpins().count().saturating_sub(1),
+    );
     if let Some(first) = notes.first_mut() {
         first.slur = slur_to_model(beat.slur);
         first.fermata |= beat.fermata;
@@ -583,6 +584,8 @@ fn beat_to_event(beat: &OptBeat, transposition: Transposition, losses: &mut Loss
     let mut event = match notes.len() {
         0 => Event::Rest(scores_core::Rest {
             fermata: beat.fermata,
+            dynamic: beat.dynamic.as_ref().map(dynamic_to_model),
+            wedge,
             ..scores_core::Rest::new(duration)
         }),
         1 => Event::Note(notes.into_iter().next().expect("checked len == 1")),
@@ -590,4 +593,47 @@ fn beat_to_event(beat: &OptBeat, transposition: Transposition, losses: &mut Loss
     };
     event.set_chord_symbol(beat.chord.as_ref().map(chord_symbol_to_model));
     event
+}
+
+/// For each voice, find glissando `Start` spanners and add a matching
+/// `Stop` on the next non-grace, non-rest note in the same voice.
+fn pair_glissando_stops(measures: &mut [Measure]) {
+    let mut voice_numbers: Vec<u8> = measures
+        .iter()
+        .flat_map(|m| m.voices.iter().map(|v| v.number))
+        .collect();
+    voice_numbers.sort_unstable();
+    voice_numbers.dedup();
+    for voice_num in voice_numbers {
+        let mut pending: Vec<scores_core::SpannerKind> = Vec::new();
+        for measure in measures.iter_mut() {
+            let Some(voice) = measure.voices.iter_mut().find(|v| v.number == voice_num) else {
+                continue;
+            };
+            for event in &mut voice.events {
+                let notes = match event {
+                    Event::Note(n) => std::slice::from_mut(n),
+                    Event::Chord(ns) => ns.as_mut_slice(),
+                    Event::Rest(_) => continue,
+                };
+                if notes.first().is_some_and(|n| n.grace) {
+                    continue;
+                }
+                let note_count = notes.len();
+                for (i, kind) in pending.drain(..).enumerate() {
+                    let idx = i.min(note_count - 1);
+                    notes[idx].spanners.push(scores_core::Spanner::stop(kind));
+                }
+                for note in notes.iter() {
+                    for spanner in &note.spanners {
+                        if spanner.edge == scores_core::SpanEdge::Start
+                            && let scores_core::SpannerKind::Glissando { .. } = &spanner.kind
+                        {
+                            pending.push(spanner.kind.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -828,6 +828,9 @@ fn push_event(
             )));
         }
         Event::Rest(rest) => {
+            if let Some(direction) = build_marking_direction(rest.dynamic.as_ref(), rest.wedge) {
+                content.push(xml::MeasureElement::Direction(direction));
+            }
             content.push(xml::MeasureElement::Note(build_rest(rest, voice_number)))
         }
         Event::Chord(notes) => {

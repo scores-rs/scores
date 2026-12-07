@@ -730,8 +730,12 @@ fn build_measure(
                 Event::Chord(notes) => notes,
                 Event::Rest(_) => &[],
             };
+            let rest_wedge = match event {
+                Event::Rest(rest) => rest.wedge,
+                _ => None,
+            };
             let marks = Marks {
-                wedge: notes.iter().find_map(|n| n.wedge),
+                wedge: notes.iter().find_map(|n| n.wedge).or(rest_wedge),
                 slur: Slur::from_flags(
                     notes.iter().any(|n| n.slur.starts()),
                     notes.iter().any(|n| n.slur.stops()),
@@ -816,6 +820,12 @@ fn element(
             let mut out = PriRest::new(value);
             if rest.fermata {
                 out.symbols.push(NoteSymbol::new(kind::FERMATA));
+            }
+            if let Some(dynamic) = &rest.dynamic {
+                match dynamic_kind(dynamic) {
+                    Some(k) => out.symbols.push(NoteSymbol::new(k)),
+                    None => losses.note("dynamics without a PriMus symbol"),
+                }
             }
             out.chord_symbol = chord_symbol;
             return Some(if out.symbols.is_empty() && out.chord_symbol.is_none() {
