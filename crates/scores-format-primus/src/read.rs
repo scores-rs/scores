@@ -18,8 +18,8 @@ use scores_core::{
 
 use crate::convert::{
     TICKS_PER_QUARTER, barline_kind_from_primus, clef_from_primus, clef_loss, duration_from_ticks,
-    duration_loss, ending_numbers, marks_from_symbols, navigation_from_text,
-    notehead_from_primus, pitch_from_staff_step, rest_durations_filling, symbol_loss,
+    duration_loss, ending_numbers, marks_from_symbols, navigation_from_text, notehead_from_primus,
+    pitch_from_staff_step, rest_durations_filling, symbol_loss,
 };
 
 /// Reads a `.pri` file, noting in `losses` what it holds that the model
