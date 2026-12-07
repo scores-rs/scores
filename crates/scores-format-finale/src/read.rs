@@ -627,6 +627,11 @@ impl<'a> Reader<'a> {
         for mark in self.articulations(entry.entnum) {
             match (&mut event, mark) {
                 (Event::Rest(rest), Mark::Fermata) => rest.fermata = true,
+                (Event::Rest(rest), Mark::Articulation(a)) => {
+                    if !rest.articulations.contains(&a) {
+                        rest.articulations.push(a);
+                    }
+                }
                 (Event::Rest(_), _) => self.lose("marks on rests"),
                 (event, mark) => {
                     // A chord's marks go on its first note, like the

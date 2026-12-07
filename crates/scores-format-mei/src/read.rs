@@ -812,6 +812,7 @@ impl ReadState {
                             chord_symbol: self.pending_chord_symbol.take(),
                             dynamic: None,
                             wedge: None,
+                            articulations: Vec::new(),
                         });
                         self.push_event(event, id);
                     }

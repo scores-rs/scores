@@ -900,6 +900,8 @@ pub struct Rest {
     pub dynamic: Option<Dynamic>,
     /// A crescendo/diminuendo hairpin starting or stopping at this rest.
     pub wedge: Option<Wedge>,
+    /// Articulations on this rest (breath marks, caesuras, ...).
+    pub articulations: Vec<Articulation>,
 }
 
 impl Rest {
@@ -911,6 +913,7 @@ impl Rest {
             chord_symbol: None,
             dynamic: None,
             wedge: None,
+            articulations: Vec::new(),
         }
     }
 }

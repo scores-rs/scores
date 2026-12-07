@@ -18,7 +18,7 @@ use scores_core::{
 
 use crate::convert::{
     TICKS_PER_QUARTER, barline_kind_from_primus, clef_from_primus, clef_loss, duration_from_ticks,
-    duration_loss, ending_numbers, is_fermata, marks_from_symbols, navigation_from_text,
+    duration_loss, ending_numbers, marks_from_symbols, navigation_from_text,
     notehead_from_primus, pitch_from_staff_step, rest_durations_filling, symbol_loss,
 };
 
@@ -654,12 +654,16 @@ fn read_voice(
                 }));
                 let symbols: &[primus_scores::NoteSymbol] =
                     rest_symbols.get(&r).map_or(&[], Vec::as_slice);
-                out.fermata = symbols.iter().any(|s| is_fermata(s.kind));
+                let marks = marks_from_symbols(symbols);
+                out.fermata = marks.fermata;
+                out.articulations = marks.articulations;
+                out.dynamic = marks.dynamic;
+                losses.note_n("ornaments on rests", marks.ornaments.len());
+                losses.note_n("technical on rests", marks.technical.len());
+                losses.note_n("pedal on rests", marks.pedal.len());
                 for symbol in symbols {
-                    match symbol_loss(symbol.kind) {
-                        Some(loss) => losses.note(loss),
-                        None if !is_fermata(symbol.kind) => losses.note("marks on rests"),
-                        None => {}
+                    if let Some(loss) = symbol_loss(symbol.kind) {
+                        losses.note(loss);
                     }
                 }
                 out.chord_symbol = rest_chords

@@ -1770,7 +1770,7 @@ fn build_plain_rest(rest: &Rest, voice_number: u8) -> xml::Note {
         false,
         voice_number,
         rest.fermata,
-        &[],
+        &rest.articulations,
         &[],
     )
 }

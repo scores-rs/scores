@@ -396,7 +396,24 @@ fn build_track(
         );
     }
 
-    losses.note_n("hairpins without an end", hairpins.open.len());
+    let trailing_stops = hairpins.close_all();
+    if !trailing_stops.is_empty() {
+        let mut unplaced = 0usize;
+        if let Some(last_measure) = measures.values_mut().last() {
+            for (voice_id, stop) in trailing_stops {
+                if let Some(voice) = last_measure.voices.get_mut(&voice_id)
+                    && let Some(last_beat) = voice.beats.last_mut()
+                {
+                    last_beat.events.push(stop);
+                } else {
+                    unplaced += 1;
+                }
+            }
+        } else {
+            unplaced = trailing_stops.len();
+        }
+        losses.note_n("hairpins without an end", unplaced);
+    }
 
     Track {
         id: track_id,
@@ -534,28 +551,55 @@ struct HairpinIds {
 }
 
 impl HairpinIds {
-    /// A start or stop (the writer drops a hairpin that never stops).
-    fn event(&mut self, voice: u8, wedge: Wedge, losses: &mut LossReport) -> Option<BeatEvent> {
+    /// A start or stop. When a new start replaces an open hairpin in the
+    /// same voice, the old one is stopped first (two events returned).
+    fn event(&mut self, voice: u8, wedge: Wedge, losses: &mut LossReport) -> Vec<BeatEvent> {
         let kind = wedge_to_optimized(wedge);
-        let id = if kind == HairpinKind::Stop {
+        if kind == HairpinKind::Stop {
             let Some(id) = self.open.remove(&voice) else {
                 losses.note("hairpin ends without a start");
-                return None;
+                return Vec::new();
             };
-            id
-        } else {
-            self.next = self.next.wrapping_add(1).max(1);
-            if self.open.insert(voice, self.next).is_some() {
-                losses.note("hairpins without an end");
-            }
-            self.next
-        };
-        Some(BeatEvent::Hairpin(HairpinEvent {
-            id,
+            return vec![BeatEvent::Hairpin(HairpinEvent {
+                id,
+                kind,
+                line: false,
+            })];
+        }
+        let mut events = Vec::new();
+        if let Some(old_id) = self.open.remove(&voice) {
+            events.push(BeatEvent::Hairpin(HairpinEvent {
+                id: old_id,
+                kind: HairpinKind::Stop,
+                line: false,
+            }));
+        }
+        self.next = self.next.wrapping_add(1).max(1);
+        self.open.insert(voice, self.next);
+        events.push(BeatEvent::Hairpin(HairpinEvent {
+            id: self.next,
             kind,
-            // The model only knows wedges, not "cresc."/"dim." text lines.
             line: false,
-        }))
+        }));
+        events
+    }
+
+    /// Stop events for all hairpins still open at end of track,
+    /// keyed by voice id.
+    fn close_all(&mut self) -> Vec<(u8, BeatEvent)> {
+        self.open
+            .drain()
+            .map(|(voice, id)| {
+                (
+                    voice.saturating_sub(1),
+                    BeatEvent::Hairpin(HairpinEvent {
+                        id,
+                        kind: HairpinKind::Stop,
+                        line: false,
+                    }),
+                )
+            })
+            .collect()
     }
 }
 
@@ -680,6 +724,9 @@ fn add_segment_marks(
         beat.events.extend(hairpins.event(voice, wedge, losses));
     }
     losses.note_n("several hairpins on one note (one kept)", wedges.count());
+    if let Event::Rest(rest) = event {
+        losses.note_n("articulations on rests", rest.articulations.len());
+    }
 }
 
 /// Attach the measure's text directions to the first voice's beats at the

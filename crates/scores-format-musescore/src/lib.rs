@@ -1223,7 +1223,7 @@ mod tests {
         let (_, losses) = reported_write(&score);
         assert_eq!(losses.get("tuplets"), 2, "{losses}");
         assert_eq!(losses.get("wavy lines"), 1, "{losses}");
-        assert_eq!(losses.get("hairpins without an end"), 1, "{losses}");
+        assert_eq!(losses.get("hairpins without an end"), 0, "{losses}");
         assert_eq!(losses.get("grace notes without a main note"), 1, "{losses}");
     }
 

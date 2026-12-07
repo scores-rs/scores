@@ -1256,12 +1256,10 @@ fn read_note(note: &xml::Note, divisions: f64, losses: &mut LossReport) -> Optio
         Event::Rest(r) => {
             r.fermata = fermata;
             r.cue = cue;
+            r.articulations = articulations;
+            r.dynamic = dynamic;
             losses.note_n("lyrics", lyrics.len());
-            losses.note_n("articulations", articulations.len());
-            losses.note_n("ornaments", ornaments.len());
-            if dynamic.is_some() {
-                losses.note("dynamics");
-            }
+            losses.note_n("ornaments on rests", ornaments.len());
         }
         Event::Chord(_) => {}
     }
