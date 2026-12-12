@@ -5,10 +5,9 @@
 //!
 //! `guitarpro` does all MSCX parsing and writing; this plugin only maps
 //! between its `LoadedScore` and [`Score`]. What round-trips:
-//! - Pitch, duration (base note value + dots only - **tuplets are always
-//!   dropped**, hard-coded `None` by the converter regardless of what's
-//!   written), and ties (including a note tied to both neighbours, as
-//!   `guitarpro`'s `TieType::Continue`).
+//! - Pitch, duration (base note value, dots, and tuplet ratio), and ties
+//!   (including a note tied to both neighbours, as `guitarpro`'s
+//!   `TieType::Continue`).
 //! - Grace notes, except on a rest: MuseScore can't hold those, so a voice
 //!   of only grace notes keeps just the rest filling it.
 //! - Multiple voices per measure.
@@ -81,11 +80,11 @@
 //!
 //! What a conversion drops or approximates is reported, per occurrence,
 //! through `read_reporting` (what `guitarpro`'s converter reports, under
-//! its own names, plus what this plugin can't carry, such as tuplets,
-//! lyrics, text directions, rehearsal marks within a measure, right-hand
-//! and non-numeric fingerings, ottavas, pedal marks, glissandos,
-//! arpeggios, cross-staff notes and church modes) and `write_reporting` (such as tuplets, stopped
-//! marks and grace notes MuseScore can't attach to a rest).
+//! its own names, plus what this plugin can't carry, such as lyrics,
+//! text directions, rehearsal marks within a measure, right-hand and
+//! non-numeric fingerings, ottavas, pedal marks, glissandos, arpeggios,
+//! cross-staff notes and church modes) and `write_reporting` (such as
+//! stopped marks and grace notes MuseScore can't attach to a rest).
 
 mod convert;
 mod read;
@@ -1333,7 +1332,6 @@ mod tests {
         });
 
         let (_, losses) = reported_write(&score);
-        assert_eq!(losses.get("tuplets"), 2, "{losses}");
         assert_eq!(losses.get("wavy lines"), 1, "{losses}");
         assert_eq!(losses.get("spans without an end"), 0, "{losses}");
         assert_eq!(

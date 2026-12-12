@@ -29,7 +29,7 @@ use guitarpro::{MsczArchive, MsczEntry, MsczFile};
 use scores_core::{BarlineType, CreditKind, Feature, NoteValue, is_classic_clef, report_unwritten};
 use scores_core::{
     Clef, Direction, Duration, Event, KeySignature, LossReport, Measure, Note, Ornament, Part,
-    Placement, Rest, Result, Score, ScoresError, Tie, TimeSignature, Transposition, Tuplet, Wedge,
+    Placement, Rest, Result, Score, ScoresError, Tie, TimeSignature, Transposition, Wedge,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -1118,8 +1118,6 @@ fn voice_beats(
     span_lines: &mut SpanLines,
     losses: &mut LossReport,
 ) -> Vec<OptBeat> {
-    // The MSCX writer has no tuplets: their notes are written plain.
-    losses.note_n("tuplets", tuplet_groups(events).len());
     let mut beats: Vec<OptBeat> = Vec::new();
     let mut graces: Vec<GraceNote> = Vec::new();
     let mut carried: Vec<&Event> = Vec::new();
@@ -1344,48 +1342,6 @@ fn note_mark_losses(notes: &[Note], transposition: Transposition, losses: &mut L
             losses.note("notes outside octaves 0 to 9, clamped");
         }
     }
-}
-
-/// The tuplets among a voice's events, one ratio per group: a run of
-/// events sharing a ratio (grace notes skipped), closed once it fills the
-/// span of `normal` notes of a plain value no shorter than its own notes'.
-fn tuplet_groups(events: &[Event]) -> Vec<Tuplet> {
-    let mut groups = Vec::new();
-    // The open group's ratio, length so far and shortest note value.
-    let mut open: Option<(Tuplet, f64, f64)> = None;
-    for event in events {
-        if event_notes(event).first().is_some_and(|n| n.grace) {
-            continue;
-        }
-        let duration = event.duration();
-        let Some(tuplet) = duration.tuplet.filter(|t| t.actual != t.normal) else {
-            open = None;
-            continue;
-        };
-        let (length, shortest) = match &mut open {
-            Some((current, length, shortest)) if *current == tuplet => {
-                *length += duration.quarter_length();
-                *shortest = shortest.min(duration.base.quarter_length());
-                (*length, *shortest)
-            }
-            _ => {
-                groups.push(tuplet);
-                let started = (
-                    tuplet,
-                    duration.quarter_length(),
-                    duration.base.quarter_length(),
-                );
-                open = Some(started);
-                (started.1, started.2)
-            }
-        };
-        let unit = length / f64::from(tuplet.normal.max(1));
-        let exponent = unit.log2();
-        if (exponent - exponent.round()).abs() < 1e-9 && unit >= shortest - 1e-9 {
-            open = None;
-        }
-    }
-    groups
 }
 
 fn event_notes(event: &Event) -> &[Note] {

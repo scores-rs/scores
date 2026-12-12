@@ -3,6 +3,7 @@
 
 use guitarpro::model::optimized::beat::{
     Duration as OptDuration, Dynamic as OptDynamic, Slur as OptSlur, SlurKind as OptSlurKind,
+    Tuplet as OptTuplet,
 };
 use guitarpro::model::optimized::effect::HairpinKind;
 use guitarpro::model::optimized::global::Transpose as OptTranspose;
@@ -52,14 +53,14 @@ pub(crate) fn note_value_to_optimized(value: NoteValue) -> OptNoteValue {
     }
 }
 
-/// Tuplets are dropped: the `guitarpro` crate's mscz converter (0.4.3)
-/// hard-codes `tuplet: None` when reading and never looks at the field when
-/// writing, regardless of what's stored here - see the module docs.
 pub(crate) fn duration_to_model(d: &OptDuration) -> Duration {
     Duration {
         base: note_value_to_model(d.base),
         dots: d.dots,
-        tuplet: None,
+        tuplet: d.tuplet.map(|t| scores_core::Tuplet {
+            actual: t.actual,
+            normal: t.normal,
+        }),
     }
 }
 
@@ -67,7 +68,10 @@ pub(crate) fn duration_to_optimized(d: &Duration) -> OptDuration {
     OptDuration {
         base: note_value_to_optimized(d.base),
         dots: d.dots,
-        tuplet: None,
+        tuplet: d.tuplet.map(|t| OptTuplet {
+            actual: t.actual,
+            normal: t.normal,
+        }),
     }
 }
 
