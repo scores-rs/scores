@@ -4,16 +4,16 @@
 
 use crate::convert::{
     articulation_to_model, barline_to_model, chord_symbol_to_model, clef_to_model,
-    duration_to_model, dynamic_to_model, key_signature_to_model, navigation_to_model,
-    notehead_to_model, ornament_to_model, pitch_to_model, slur_to_model, transposition_to_model,
-    wedge_to_model,
+    duration_to_model, dynamic_to_model, fingering_to_model, key_signature_to_model,
+    navigation_to_model, notehead_to_model, ornament_to_model, pitch_to_model, slur_to_model,
+    transposition_to_model, wedge_to_model,
 };
 use guitarpro::model::optimized::beat::{Beat as OptBeat, GraceNote};
 use guitarpro::model::optimized::effect::{BeatEvent, HairpinKind};
 use guitarpro::model::optimized::global::InstrumentKind;
 use guitarpro::model::optimized::metadata::Mode as OptMode;
 use guitarpro::model::optimized::note::{
-    Articulation as OptArticulation, Note as OptNote, NoteValue as OptNoteValue,
+    Articulation as OptArticulation, FingeringKind, Note as OptNote, NoteValue as OptNoteValue,
     Notehead as OptNotehead, TieType,
 };
 use guitarpro::model::optimized::timeline::{EndingKind, JumpKind, MeasureDef};
@@ -38,6 +38,11 @@ pub fn read(data: &[u8], losses: &mut LossReport) -> Result<Score> {
     }
     note_unread_elements(&file.mscx, losses);
     let loaded = outcome.score.score;
+    // Fingerings the parser didn't attach to a note.
+    losses.note_n(
+        "fingerings",
+        count_elements(&file.mscx.raw_xml, "Fingering").saturating_sub(carried_fingerings(&loaded)),
+    );
     let modes = loaded
         .timeline
         .iter()
@@ -112,6 +117,8 @@ pub fn read(data: &[u8], losses: &mut LossReport) -> Result<Score> {
                 .collect()
         })
         .collect();
+
+    let rehearsal_marks = rehearsal_marks(&loaded, losses);
 
     let mut parts = Vec::new();
     for track in &loaded.tracks {
@@ -209,7 +216,7 @@ pub fn read(data: &[u8], losses: &mut LossReport) -> Result<Score> {
 
             measures.push(Measure {
                 directions: Vec::new(),
-                rehearsal_mark: None,
+                rehearsal_mark: rehearsal_marks[index].clone(),
                 clef_changes: Vec::new(),
                 number: (index + 1) as u32,
                 attributes,
@@ -341,16 +348,14 @@ fn note_unread_elements(mscx: &guitarpro::Mscx, losses: &mut LossReport) {
         credits,
     );
 
-    const ELEMENTS: [(&str, &str); 12] = [
+    const ELEMENTS: [(&str, &str); 10] = [
         ("staffMove", "cross-staff notes"),
         ("Tuplet", "tuplets"),
         ("Lyrics", "lyrics"),
         ("StaffText", "text directions"),
         ("SystemText", "text directions"),
         ("Expression", "text directions"),
-        ("RehearsalMark", "rehearsal marks"),
         ("InstrumentChange", "instrument changes"),
-        ("Fingering", "fingerings"),
         ("Ottava", "ottava lines"),
         ("Pedal", "pedal marks"),
         ("Arpeggio", "arpeggios"),
@@ -360,7 +365,26 @@ fn note_unread_elements(mscx: &guitarpro::Mscx, losses: &mut LossReport) {
     }
 }
 
+/// How many fingerings `guitarpro` carried on notes, grace notes included.
+fn carried_fingerings(loaded: &guitarpro::model::optimized::global::Score) -> usize {
+    loaded
+        .tracks
+        .iter()
+        .flat_map(|track| track.measures.values())
+        .flat_map(|measure| measure.voices.values())
+        .flat_map(|voice| &voice.beats)
+        .flat_map(|beat| {
+            beat.notes
+                .iter()
+                .chain(beat.grace_notes.iter().map(|grace| &grace.note))
+        })
+        .map(|note| note.fingerings.len())
+        .sum()
+}
+
 /// How many `<name>` elements `xml` has (start or empty tags).
+/// Counts tag occurrences by string matching — may over-count inside
+/// comments or CDATA, which MuseScore files don't normally contain.
 fn count_elements(xml: &str, name: &str) -> usize {
     let tag = format!("<{name}");
     xml.match_indices(&tag)
@@ -371,6 +395,58 @@ fn count_elements(xml: &str, name: &str) -> usize {
             )
         })
         .count()
+}
+
+/// Each measure's rehearsal mark. MuseScore's are system-wide (shown over
+/// the top staff, and in each part's own score), so it goes on every
+/// part's measure. The model has one per measure, at its start: a later
+/// one is moved there, and more than one reported (the first kept; a copy
+/// on another staff at the same place is the same mark).
+fn rehearsal_marks(
+    loaded: &guitarpro::model::optimized::global::Score,
+    losses: &mut LossReport,
+) -> Vec<Option<String>> {
+    loaded
+        .timeline
+        .iter()
+        .map(|def| {
+            let mut marks: Vec<(u32, &String)> = Vec::new();
+            for track in &loaded.tracks {
+                let Some(data) = track.measures.get(&def.index) else {
+                    continue;
+                };
+                let mut voice_ids: Vec<&u8> = data.voices.keys().collect();
+                voice_ids.sort();
+                for voice_id in voice_ids {
+                    for beat in &data.voices[voice_id].beats {
+                        marks.extend(beat.events.iter().filter_map(|event| match event {
+                            BeatEvent::Rehearsal(mark) => Some((beat.tick_offset, &mark.label)),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+            // Earliest first, in staff and voice order at one time.
+            marks.sort_by_key(|&(tick, _)| tick);
+            let mut seen = Vec::new();
+            marks.retain(|mark| {
+                let new = !seen.contains(mark);
+                if new {
+                    seen.push(*mark);
+                }
+                new
+            });
+            let (&(tick, label), more) = marks.split_first()?;
+            if tick != 0 {
+                losses.note("rehearsal marks within a measure, moved to its start");
+            }
+            losses.note_n(
+                "several rehearsal marks in a measure (first kept)",
+                more.len(),
+            );
+            Some(label.clone())
+        })
+        .collect()
 }
 
 /// Each measure's ending: a volta starts at a timeline measure's left
@@ -495,6 +571,7 @@ fn note_to_model(
 ) -> Option<Note> {
     let Some(pitch) = note.pitch else {
         losses.note("notes without a pitch");
+        losses.note_n("fingerings", note.fingerings.len());
         return None;
     };
     // Where a stringed instrument plays it.
@@ -535,6 +612,16 @@ fn note_to_model(
         }
     }
     out.ornaments = note.ornaments.iter().map(ornament_to_model).collect();
+    // Fingerings, string numbers and open strings.
+    for fingering in &note.fingerings {
+        match fingering_to_model(fingering) {
+            Some(technical) => out.technical.push(technical),
+            None if fingering.kind == FingeringKind::RightHand => {
+                losses.note("right-hand fingerings");
+            }
+            None => losses.note("fingerings other than numbers"),
+        }
+    }
     for tech in &note.techniques {
         use guitarpro::model::optimized::note::{TechniqueKind, TechniqueParams};
         if tech.kind == TechniqueKind::Glissando {

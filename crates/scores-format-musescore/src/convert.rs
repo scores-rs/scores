@@ -17,7 +17,7 @@ use guitarpro::model::optimized::timeline::{BarlineStyle, JumpKind};
 use guitarpro::model::optimized::track::Clef as OptClef;
 use scores_core::{
     Articulation, BarlineType, ChordKind, ChordRoot, ChordSymbol, Clef, Duration, Dynamic,
-    KeySignature, Mode, Navigation, NoteValue, Notehead, Ornament, Pitch, Slur, Step,
+    KeySignature, Mode, Navigation, NoteValue, Notehead, Ornament, Pitch, Slur, Step, Technical,
     Transposition, Wedge,
 };
 
@@ -547,6 +547,50 @@ pub(crate) fn notehead_to_model(head: Option<OptNotehead>) -> Notehead {
         Some(OptNotehead::Square) => Notehead::Square,
         Some(OptNotehead::Slash) => Notehead::Slash,
         _ => Notehead::Normal,
+    }
+}
+
+/// A fingering, string number or open string as MuseScore prints it. A
+/// finger number is written as is (a keyboard's 1-5, a guitar's 1-4), in
+/// the left-hand guitar style on a `fretted` instrument; the thumb (0) as
+/// a left-hand "T" there or not, since a left-hand 0 is an open string,
+/// written that way.
+pub(crate) fn fingering_to_optimized(
+    technical: &Technical,
+    fretted: bool,
+) -> Option<guitarpro::model::optimized::note::Fingering> {
+    use guitarpro::model::optimized::note::{Fingering, FingeringKind};
+    let (text, kind) = match technical {
+        Technical::Fingering(0) if fretted => ("T".to_string(), FingeringKind::LeftHand),
+        Technical::Fingering(0) => ("T".to_string(), FingeringKind::Plain),
+        Technical::Fingering(finger) if fretted => (finger.to_string(), FingeringKind::LeftHand),
+        Technical::Fingering(finger) => (finger.to_string(), FingeringKind::Plain),
+        Technical::OpenString if fretted => ("0".to_string(), FingeringKind::LeftHand),
+        Technical::OpenString => ("0".to_string(), FingeringKind::Plain),
+        Technical::StringNumber(string) => (string.to_string(), FingeringKind::StringNumber),
+        _ => return None,
+    };
+    Some(Fingering { text, kind })
+}
+
+/// A MuseScore fingering as the model's mark: the inverse of
+/// [`fingering_to_optimized`]. A 0 is an open string in either style (no
+/// keyboard finger is 0). A right-hand finger, or a text that isn't a
+/// number where one is meant, has none.
+pub(crate) fn fingering_to_model(
+    fingering: &guitarpro::model::optimized::note::Fingering,
+) -> Option<Technical> {
+    use guitarpro::model::optimized::note::FingeringKind;
+    let text = fingering.text.trim();
+    let number = text.parse::<u8>().ok();
+    match fingering.kind {
+        FingeringKind::Plain | FingeringKind::LeftHand => match text {
+            "T" | "t" => Some(Technical::Fingering(0)),
+            "0" => Some(Technical::OpenString),
+            _ => number.map(Technical::Fingering),
+        },
+        FingeringKind::StringNumber => number.map(Technical::StringNumber),
+        FingeringKind::RightHand => None,
     }
 }
 

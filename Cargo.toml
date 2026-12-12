@@ -27,7 +27,7 @@ license = "MIT OR Apache-2.0"
 clap = { version = "4", features = ["derive"] }
 finale-scores = { git = "https://github.com/scores-rs/finale-scores.git" }
 forte-scores = { git = "https://github.com/scores-rs/forte-scores.git" }
-guitarpro = { git = "https://codeberg.org/SimonIT/scorelib.git", branch = "feat/mscz-glissando" }
+guitarpro = { git = "https://codeberg.org/SimonIT/scorelib.git", branch = "feat/mscz-fingering-rehearsal-spanline" }
 mei-scores = { git = "https://github.com/scores-rs/mei-scores.git" }
 midly = "0.5"
 primus-scores = { git = "https://github.com/scores-rs/primus-scores.git" }
